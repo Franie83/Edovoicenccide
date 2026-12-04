@@ -1,0 +1,172 @@
+﻿{% extends "base.html" %}
+{% block content %}
+<div class="min-h-screen flex items-center justify-center py-12 px-4 sm:px-6 lg:px-8">
+    <div class="max-w-md w-full space-y-8">
+        <!-- Header -->
+        <div>
+            <div class="mx-auto h-24 w-24 bg-gradient-to-br from-blue-600 to-indigo-600 rounded-2xl flex items-center justify-center shadow-2xl mb-6">
+                <span class="text-4xl">🗣️</span>
+            </div>
+            <h2 class="mt-6 text-center text-3xl font-bold text-gray-900">
+                Welcome to EdoVoice
+            </h2>
+            <p class="mt-2 text-center text-sm text-gray-600 max-w">
+                Sign in to report issues and track solutions in your community
+            </p>
+        </div>
+
+        <!-- Flash Messages -->
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="p-4 rounded-2xl {% if category == 'error' %}bg-red-50 text-red-800 border-2 border-red-200{% else %}bg-green-50 text-green-800 border-2 border-green-200{% endif %}">
+                        {{ message }}
+                    </div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
+        <!-- Login Form -->
+        <form method="POST" class="mt-8 space-y-6 bg-white/80 backdrop-blur-md rounded-3xl p-8 shadow-2xl border border-gray-200">
+            <!-- Phone Number -->
+            <div>
+                <label for="phoneNumber" class="block text-sm font-medium text-gray-700 mb-2">
+                    📱 Phone Number
+                </label>
+                <div class="relative">
+                    <div class="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
+                        <span class="text-gray-500 text-sm">🇳🇬</span>
+                    </div>
+                    <input
+                        type="tel"
+                        name="phoneNumber"
+                        id="phoneNumber"
+                        required
+                        class="appearance-none rounded-2xl relative block w-full px-12 py-4 border border-gray-300 placeholder-gray-500 text-gray-900 focus:outline-none focus:ring-4 focus:ring-blue-500 focus:border-transparent bg-white/50 backdrop-blur-sm shadow-lg transition-all duration-200 hover:shadow-xl"
+                        placeholder="07012345678"
+                        pattern="[0-9]{11}"
+                        value="{{ request.form.phoneNumber or '' }}"
+                    >
+                </div>
+            </div>
+
+            <!-- Password -->
+            <div>
+                <label for="password" class="block text-sm font-medium text-gray-700 mb-2">
+                    🔒 Password
+                </label>
+                <div class="relative">
+                    <input
+                        type="password"
+                        name="password"
+                        id="password"
+                        required
+                        class="appearance-none rounded-2xl relative block w-full px-4 py-4 border border-gray-300 placeholder-gray-500 text-gray-900 focus:outline-none focus:ring-4 focus:ring-blue-500 focus:border-transparent bg-white/50 backdrop-blur-sm shadow-lg transition-all duration-200 hover:shadow-xl"
+                        placeholder="Enter your password"
+                    >
+                    <button type="button" onclick="togglePassword()" class="absolute inset-y-0 right-0 pr-4 flex items-center">
+                        <svg id="eye-icon" class="h-6 w-6 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- NEW: Forgot Password Link -->
+            <div class="flex items-center justify-end">
+                <a href="{{ url_for('forgot_password') }}"
+                   class="text-sm font-medium text-orange-600 hover:text-orange-500 transition-all hover:underline flex items-center">
+                    <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"/>
+                    </svg>
+                    Forgot password?
+                </a>
+            </div>
+
+            <!-- Submit Button -->
+            <div>
+                <button
+                    type="submit"
+                    class="group relative w-full flex justify-center py-4 px-4 border border-transparent text-sm font-bold rounded-2xl text-white bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 focus:outline-none focus:ring-4 focus:ring-offset-2 focus:ring-blue-500 shadow-xl hover:shadow-2xl transform hover:-translate-y-0.5 transition-all duration-200"
+                >
+                    <span class="absolute left-0 inset-y-0 flex items-center pl-3">
+                        <svg class="h-6 w-6 text-white group-hover:translate-x-1 transition-transform duration-200" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 16l-4-4m0 0l4-4m-4 4h14"/>
+                        </svg>
+                    </span>
+                    Sign In
+                </button>
+            </div>
+
+
+
+
+            <!-- Quick Access: retained for local and Render testing -->
+            <div class="border border-amber-300 bg-amber-50 rounded-2xl p-4 space-y-3">
+                <div>
+                    <h3 class="text-sm font-bold text-amber-900">
+                        Development Quick Access
+                    </h3>
+                    <p class="text-xs text-amber-800 mt-1">
+                        Testing accounts only. Select an account to fill the login fields.
+                    </p>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <button type="button"
+                            onclick="quickLogin('07000000001', 'super123')"
+                            class="rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold py-3 px-2">
+                        Super Admin
+                    </button>
+                    <button type="button"
+                            onclick="quickLogin('00000000000', 'admin123')"
+                            class="rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold py-3 px-2">
+                        Admin
+                    </button>
+                    <button type="button"
+                            onclick="quickLogin('08161214812', 'user123')"
+                            class="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold py-3 px-2">
+                        User
+                    </button>
+                </div>
+            </div>
+
+            <!-- Sign Up Link -->
+            <div class="text-center pt-4 border-t border-gray-200">
+                <p class="text-sm text-gray-600">
+                    Don't have an account?
+                    <a href="{{ url_for('register') }}" class="font-semibold text-blue-600 hover:text-blue-500 transition">
+                        Sign Up →
+                    </a>
+                </p>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+
+function quickLogin(phone, password) {
+    document.getElementById('phoneNumber').value = phone;
+    document.getElementById('password').value = password;
+    document.getElementById('password').focus();
+}
+
+function togglePassword() {
+    const password = document.getElementById('password');
+    const eyeIcon = document.getElementById('eye-icon');
+
+    if (password.type === 'password') {
+        password.type = 'text';
+        eyeIcon.innerHTML = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.878 9.878L3 3m6.878 6.878L19 19"/>';
+    } else {
+        password.type = 'password';
+        eyeIcon.innerHTML = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/>';
+    }
+}
+
+// Auto-focus phone input
+document.getElementById('phoneNumber').focus();
+</script>
+{% endblock %}
