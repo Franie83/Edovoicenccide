@@ -1,11 +1,12 @@
 from werkzeug.exceptions import RequestEntityTooLarge
 from flask import abort
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify, flash, send_from_directory
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify, flash, send_from_directory, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from datetime import datetime, timedelta
 
 from models import db, User, Report, AuditTrail
+import cloudinary_storage
 from sqlalchemy import or_, text, inspect as sqlalchemy_inspect
 import os
 import secrets
@@ -669,6 +670,7 @@ def upload_resolution_video(report_id):
     report = Report.query.get_or_404(report_id)
     current = get_user(session['user_phone'])
 
+    # Preserve the existing report-level authorization rules.
     if current is None or not (
         current.role == 'SuperAdmin'
         or (
@@ -713,33 +715,73 @@ def upload_resolution_video(report_id):
 
     upload_folder = app.config['UPLOAD_FOLDER']
     os.makedirs(upload_folder, exist_ok=True)
-
     video_path = os.path.join(upload_folder, filename)
+
     old_resolution_url = report.resolutionVideoUrl
     old_status = report.status
+
+    # The flat ID matches the existing Cloudinary storage ID validator.
+    safe_report_id = secure_filename(str(report.id))
+    if not safe_report_id:
+        return jsonify({
+            'success': False,
+            'error': 'Invalid report identifier',
+        }), 400
+
+    requested_public_id = (
+        f"edovoice/resolutions/{safe_report_id}_{uuid.uuid4().hex}"
+    )
+
+    cloudinary_upload_confirmed = False
+    cloudinary_public_id = None
+    committed = False
 
     try:
         video_file.save(video_path)
 
         validation_error = validate_video_file(video_path)
-
         if validation_error:
-            try:
-                os.remove(video_path)
-            except OSError:
-                pass
-
             return jsonify({
                 'success': False,
                 'error': validation_error,
             }), 400
 
+        upload_result = cloudinary_storage.upload_video(
+            video_path,
+            requested_public_id,
+        )
+
+        # The storage helper validates the upstream Cloudinary response.
+        # Only the exact requested asset may be referenced or compensated.
+        if not isinstance(upload_result, dict):
+            raise RuntimeError("Cloudinary returned invalid upload metadata")
+
+        cloudinary_public_id = upload_result.get('public_id')
+        cloudinary_upload_confirmed = (
+            cloudinary_public_id == requested_public_id
+        )
+
+        stored_format = str(
+            upload_result.get('format') or ''
+        ).lower()
+
+        if not cloudinary_upload_confirmed:
+            raise RuntimeError("Cloudinary public ID did not match the request")
+
+        if upload_result.get('resource_type') != 'video':
+            raise RuntimeError("Cloudinary resource type is not video")
+
+        if upload_result.get('delivery_type') != 'authenticated':
+            raise RuntimeError("Cloudinary video is not authenticated")
+
+        if stored_format not in {'mp4', 'mov', 'avi', 'mkv', 'webm'}:
+            raise RuntimeError("Cloudinary returned an unsupported video format")
+
         report.resolutionVideoUrl = (
-            f"/static/uploads/videos/{filename}"
+            f"cloudinary://{cloudinary_public_id}.{stored_format}"
         )
         report.status = 'Completed'
 
-        # Record resolution evidence upload in permanent report history.
         resolution_audit = AuditTrail(
             report_id=report.id,
             action='resolution_video_uploaded',
@@ -751,18 +793,21 @@ def upload_resolution_video(report_id):
         )
 
         db.session.add(resolution_audit)
-
-        # Save report and audit event atomically.
         db.session.commit()
+        committed = True
 
     except Exception as exc:
         db.session.rollback()
 
-        try:
-            if os.path.isfile(video_path):
-                os.remove(video_path)
-        except OSError:
-            pass
+        # Compensate only for the exact confirmed new upload.
+        if cloudinary_upload_confirmed and cloudinary_public_id:
+            try:
+                cloudinary_storage.delete_video(cloudinary_public_id)
+            except Exception as cleanup_exc:
+                print(
+                    "New resolution Cloudinary cleanup failed: "
+                    f"{cleanup_exc}"
+                )
 
         print(f"Resolution upload failed: {exc}")
 
@@ -771,8 +816,41 @@ def upload_resolution_video(report_id):
             'error': 'File upload failed',
         }), 500
 
-    # Remove the previous resolution file only after the new
-    # file and its database reference have been committed.
+    finally:
+        try:
+            if os.path.isfile(video_path):
+                os.remove(video_path)
+        except OSError as cleanup_exc:
+            print(f"Resolution staging cleanup failed: {cleanup_exc}")
+
+    if not committed:
+        return jsonify({
+            'success': False,
+            'error': 'File upload failed',
+        }), 500
+
+    # Remove an old Cloudinary asset only after the new DB reference commits.
+    if isinstance(old_resolution_url, str) and old_resolution_url.startswith(
+        'cloudinary://'
+    ):
+        old_reference = old_resolution_url[len('cloudinary://'):]
+        if '.' in old_reference:
+            old_public_id, old_format = old_reference.rsplit('.', 1)
+            old_prefix = f"edovoice/resolutions/{safe_report_id}_"
+
+            if (
+                old_public_id.startswith(old_prefix)
+                and old_format.lower() in {'mp4', 'mov', 'avi', 'mkv', 'webm'}
+            ):
+                try:
+                    cloudinary_storage.delete_video(old_public_id)
+                except Exception as cleanup_exc:
+                    print(
+                        "Old resolution Cloudinary cleanup failed: "
+                        f"{cleanup_exc}"
+                    )
+
+    # Preserve cleanup for legacy local resolution videos.
     if old_resolution_url:
         old_path = stored_video_path(old_resolution_url)
 
@@ -780,8 +858,8 @@ def upload_resolution_video(report_id):
             try:
                 if os.path.isfile(old_path):
                     os.remove(old_path)
-            except OSError as exc:
-                print(f"Old resolution video cleanup failed: {exc}")
+            except OSError as cleanup_exc:
+                print(f"Old resolution video cleanup failed: {cleanup_exc}")
 
     return jsonify({
         'success': True,
@@ -790,7 +868,6 @@ def upload_resolution_video(report_id):
     })
 
 
-# MAIN ROUTES
 @app.route('/')
 def index():
     return redirect(url_for('register'))
@@ -1013,6 +1090,8 @@ def new_report():
 
     if request.method == 'POST':
         video_path = None
+        cloudinary_public_id = None
+        cloudinary_upload_confirmed = False
 
         try:
             selected_admin_name = (
@@ -1153,10 +1232,39 @@ def new_report():
                     'error': validation_error,
                 }), 400
 
-            video_url = f"/static/uploads/videos/{filename}"
+            report_id = (
+                f"report-{int(datetime.now().timestamp())}-{unique_id}"
+            )
+
+            cloudinary_public_id = (
+                f"edovoice/reports/{report_id}"
+            )
+
+            uploaded_asset = cloudinary_storage.upload_video(
+                video_path,
+                cloudinary_public_id,
+            )
+            cloudinary_upload_confirmed = True
+
+            stored_format = uploaded_asset.get("format")
+
+            if (
+                not isinstance(stored_format, str)
+                or stored_format.lower() not in {
+                    "mp4", "mov", "avi", "mkv", "webm"
+                }
+            ):
+                raise RuntimeError(
+                    "Cloudinary returned an unsupported video format."
+                )
+
+            video_url = (
+                f"cloudinary://{cloudinary_public_id}."
+                f"{stored_format.lower()}"
+            )
 
             report = Report(
-                id=f"report-{int(datetime.now().timestamp())}-{unique_id}",
+                id=report_id,
                 userPhoneNumber=session['user_phone'],
                 category=selected_admin_name,
                 description=description,
@@ -1189,6 +1297,16 @@ def new_report():
             # Report and audit record are committed together.
             db.session.commit()
 
+            # Cloudinary now holds the video; remove the staging copy.
+            try:
+                if video_path and os.path.isfile(video_path):
+                    os.remove(video_path)
+            except OSError as cleanup_error:
+                print(
+                    "Temporary complaint video cleanup failed: "
+                    f"{cleanup_error}"
+                )
+
             return jsonify({
                 'success': True,
                 'report_id': report.id,
@@ -1196,6 +1314,17 @@ def new_report():
 
         except RequestEntityTooLarge:
             db.session.rollback()
+
+            if cloudinary_upload_confirmed:
+                try:
+                    cloudinary_storage.delete_video(
+                        cloudinary_public_id
+                    )
+                except Exception as cleanup_error:
+                    print(
+                        "New Cloudinary report video cleanup failed: "
+                        f"{cleanup_error}"
+                    )
 
             if video_path and os.path.isfile(video_path):
                 try:
@@ -1213,6 +1342,17 @@ def new_report():
 
         except Exception as exc:
             db.session.rollback()
+
+            if cloudinary_upload_confirmed:
+                try:
+                    cloudinary_storage.delete_video(
+                        cloudinary_public_id
+                    )
+                except Exception as cleanup_error:
+                    print(
+                        "New Cloudinary report video cleanup failed: "
+                        f"{cleanup_error}"
+                    )
 
             # Remove the new upload if the database operation fails.
             if video_path and os.path.isfile(video_path):
@@ -1323,8 +1463,7 @@ def protected_report_video(report_id, video_type):
     if report is None:
         abort(404)
 
-    # Apply the same report-level authorization rules
-    # used by the dashboard and report detail page.
+    # Apply the existing report-level authorization rules.
     if current_user.role == 'SuperAdmin':
         allowed = True
 
@@ -1362,45 +1501,162 @@ def protected_report_video(report_id, video_type):
     else:
         abort(404)
 
-    if not stored_url:
+    if not isinstance(stored_url, str) or not stored_url:
         abort(404)
 
-    # Only accept filenames stored under the existing
-    # video URL prefix. Do not accept arbitrary paths.
+    # --------------------------------------------------
+    # LEGACY LOCAL VIDEO DELIVERY
+    # --------------------------------------------------
+
     video_prefix = '/static/uploads/videos/'
 
-    if not isinstance(stored_url, str):
+    if stored_url.startswith(video_prefix):
+        filename = stored_url[len(video_prefix):]
+
+        if (
+            not filename
+            or filename in ('.', '..')
+            or os.path.basename(filename) != filename
+            or '/' in filename
+            or chr(92) in filename
+        ):
+            abort(404)
+
+        full_path = os.path.join(
+            app.config['UPLOAD_FOLDER'],
+            filename
+        )
+
+        if not os.path.isfile(full_path):
+            abort(404)
+
+        response = send_from_directory(
+            app.config['UPLOAD_FOLDER'],
+            filename,
+            conditional=True,
+        )
+
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+
+        return response
+
+    # --------------------------------------------------
+    # PRIVATE CLOUDINARY VIDEO DELIVERY
+    # Reference format:
+    # cloudinary://edovoice/reports/REPORT_ID.mp4
+    # cloudinary://edovoice/resolutions/REPORT_ID.mp4
+    # --------------------------------------------------
+
+    cloudinary_prefix = 'cloudinary://'
+
+    if not stored_url.startswith(cloudinary_prefix):
         abort(404)
 
-    if not stored_url.startswith(video_prefix):
-        abort(404)
+    asset_reference = stored_url[len(cloudinary_prefix):]
 
-    filename = stored_url[len(video_prefix):]
+    public_id, separator, video_format = asset_reference.rpartition('.')
+
+    allowed_formats = {
+        'mp4',
+        'mov',
+        'avi',
+        'mkv',
+        'webm',
+    }
 
     if (
-        not filename
-        or filename in ('.', '..')
-        or os.path.basename(filename) != filename
-        or '/' in filename
-        or chr(92) in filename
+        not separator
+        or not public_id
+        or video_format.lower() not in allowed_formats
     ):
         abort(404)
 
-    full_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    upstream = None
 
-    if not os.path.isfile(full_path):
+    try:
+        upstream = cloudinary_storage.open_video_stream(
+            public_id=public_id,
+            video_format=video_format.lower(),
+            range_header=request.headers.get('Range'),
+            method=request.method,
+        )
+
+    except ValueError:
         abort(404)
 
-    # conditional=True enables HTTP range requests,
-    # allowing browser playback and seeking.
-    response = send_from_directory(
-        app.config['UPLOAD_FOLDER'],
-        filename,
-        conditional=True,
+    except Exception as exc:
+        print(f"Cloudinary video connection failed: {exc}")
+        abort(502)
+
+    upstream_status = upstream.status
+
+    # Forward only the headers needed for browser playback.
+    safe_headers = {}
+
+    for header_name in (
+        'Content-Type',
+        'Content-Length',
+        'Content-Range',
+        'Accept-Ranges',
+    ):
+        header_value = upstream.headers.get(header_name)
+
+        if header_value is not None:
+            safe_headers[header_name] = header_value
+
+    safe_headers['Cache-Control'] = 'private, no-store'
+    safe_headers['X-Content-Type-Options'] = 'nosniff'
+
+    # An unsatisfied Range request must retain HTTP 416
+    # and its Content-Range header.
+    if upstream_status == 416:
+        response = Response(
+            status=416,
+            headers=safe_headers,
+        )
+
+        response.call_on_close(
+            lambda: cloudinary_storage.close_video_stream(upstream)
+        )
+
+        return response
+
+    # Only successful full or partial video responses are streamed.
+    if upstream_status not in (200, 206):
+        cloudinary_storage.close_video_stream(upstream)
+
+        if upstream_status in (401, 403, 404):
+            abort(404)
+
+        abort(502)
+
+    # HEAD returns headers without a response body.
+    if request.method == 'HEAD':
+        response = Response(
+            status=upstream_status,
+            headers=safe_headers,
+        )
+
+        response.call_on_close(
+            lambda: cloudinary_storage.close_video_stream(upstream)
+        )
+
+        return response
+
+    # Stream video in chunks. Do not load the entire video into memory.
+    response = Response(
+        cloudinary_storage.iter_video_chunks(upstream),
+        status=upstream_status,
+        headers=safe_headers,
+        direct_passthrough=True,
     )
 
-    response.headers['Cache-Control'] = 'private, no-store'
-    response.headers['X-Content-Type-Options'] = 'nosniff'
+    # Also close the upstream connection if the downstream
+    # response is closed before its generator starts or finishes.
+    response.call_on_close(
+        lambda: cloudinary_storage.close_video_stream(upstream)
+    )
 
     return response
 
