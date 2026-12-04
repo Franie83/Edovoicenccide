@@ -45,9 +45,11 @@ else:
     )
 
     if production_marker and not configured_upload_folder:
-        raise RuntimeError(
-            "Production requires EDOVOICE_UPLOAD_FOLDER "
-            "pointing to persistent video storage."
+        # Render Free has no persistent disk. Use temporary staging
+        # storage; Cloudinary remains the permanent video store.
+        configured_upload_folder = os.path.join(
+            tempfile.gettempdir(),
+            "EdoVoice_uploads",
         )
 
     if configured_upload_folder:
