@@ -7,11 +7,12 @@
             <h1 class="text-4xl font-bold bg-gradient-to-r from-purple-600 to-indigo-600 bg-clip-text text-transparent">
                 👥 User Management
             </h1>
-            <p class="text-xl text-gray-600 mt-2">Manage all system users</p>
+            <p class="text-xl text-gray-600 mt-2">{% if is_super_admin %}Manage all system users{% else %}View the user directory{% endif %}</p>
         </div>
-        <button onclick="openAddModal()" class="bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white px-8 py-4 rounded-2xl font-bold text-lg shadow-xl hover:shadow-2xl transition-all transform hover:scale-105">
+        {% if is_super_admin %}<button onclick="openAddModal()" class="bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white px-8 py-4 rounded-2xl font-bold text-lg shadow-xl hover:shadow-2xl transition-all transform hover:scale-105">
             ➕ Add New User
         </button>
+{% endif %}
     </div>
 
     <!-- Search Form -->
@@ -20,7 +21,7 @@
             type="text"
             name="search"
             value="{{ search or '' }}"
-            placeholder="Search by name or phone..."
+            placeholder="{% if is_super_admin %}Search by name or phone...{% else %}Search by name...{% endif %}"
             class="flex-1 px-6 py-4 border-2 border-gray-200 rounded-2xl focus:ring-4 focus:ring-purple-500 focus:border-transparent shadow-lg transition-all"
         >
         <button type="submit" class="px-8 py-4 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white font-bold rounded-2xl shadow-lg hover:shadow-xl transition-all transform hover:scale-105">
@@ -41,9 +42,10 @@
                     <tr>
                         <th class="px-8 py-6 text-left text-xs font-bold text-gray-700 uppercase tracking-wider">SN</th>
                         <th class="px-6 py-6 text-left text-xs font-bold text-gray-700 uppercase tracking-wider">Full Name</th>
-                        <th class="px-6 py-6 text-left text-xs font-bold text-gray-700 uppercase tracking-wider">Phone</th>
+                        {% if is_super_admin %}<th class="px-6 py-6 text-left text-xs font-bold text-gray-700 uppercase tracking-wider">Phone</th>
+{% endif %}
                         <th class="px-6 py-6 text-left text-xs font-bold text-gray-700 uppercase tracking-wider">Role</th>
-                        <th class="px-8 py-6 text-left text-xs font-bold text-gray-700 uppercase tracking-wider">Actions</th>
+                        <th class="px-8 py-6 text-left text-xs font-bold text-gray-700 uppercase tracking-wider">{% if is_super_admin %}Actions{% else %}Access{% endif %}</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-gray-200">
@@ -67,9 +69,10 @@
                                 </div>
                             </div>
                         </td>
-                        <td class="px-6 py-6 whitespace-nowrap text-sm font-mono font-semibold text-gray-900">
+                        {% if is_super_admin %}<td class="px-6 py-6 whitespace-nowrap text-sm font-mono font-semibold text-gray-900">
                             {{ user.phoneNumber }}
                         </td>
+{% endif %}
                         <td class="px-6 py-6 whitespace-nowrap">
                             <span class="px-4 py-2 rounded-full text-xs font-bold
                                 {% if user.role == 'SuperAdmin' %}bg-purple-100 text-purple-800
@@ -107,7 +110,7 @@
                             </div>
                             {% else %}
                             <span class="text-sm text-gray-500 italic bg-gray-100 px-4 py-2 rounded-xl">
-                                👁️ View only (Admin access required)
+                                👁️ Read-only directory access
                             </span>
                             {% endif %}
                         </td>
@@ -124,15 +127,16 @@
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z"/>
         </svg>
         <h3 class="text-2xl font-bold text-gray-800 mb-4">No users found</h3>
-        <p class="text-lg text-gray-600 mb-8">Get started by adding your first user</p>
-        <button onclick="openAddModal()" class="bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white px-10 py-4 rounded-2xl font-bold text-lg shadow-2xl hover:shadow-3xl transition-all transform hover:scale-105">
+        <p class="text-lg text-gray-600 mb-8">{% if is_super_admin %}Get started by adding your first user{% else %}There are no users available in this directory{% endif %}</p>
+        {% if is_super_admin %}<button onclick="openAddModal()" class="bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white px-10 py-4 rounded-2xl font-bold text-lg shadow-2xl hover:shadow-3xl transition-all transform hover:scale-105">
             ➕ Add First User
         </button>
+{% endif %}
     </div>
     {% endif %}
 </div>
 
-<!-- Add User Modal -->
+{% if is_super_admin %}<!-- Add User Modal -->
 <div id="addModal" class="fixed inset-0 bg-black bg-opacity-50 hidden z-50 flex items-center justify-center p-4">
     <div class="bg-white rounded-3xl p-8 max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl">
         <div class="flex justify-between items-center mb-6">
@@ -234,11 +238,12 @@
     </div>
 </div>
 
+{% endif %}
 {% endblock %}
 
 {% block scripts %}
 <script>
-let currentEditPhone = '';
+{% if is_super_admin %}let currentEditPhone = '';
 let pendingDeletePhone = '';
 let pendingDeleteName = '';
 
@@ -405,7 +410,8 @@ document.querySelectorAll('.fixed.inset-0').forEach(modal => {
     });
 });
 
-// Auto-close flash messages after 5 seconds
+
+{% endif %}// Auto-close flash messages after 5 seconds
 setTimeout(() => {
     document.querySelectorAll('.flash-message').forEach(msg => {
         msg.style.transition = 'opacity 0.5s';

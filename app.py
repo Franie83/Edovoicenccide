@@ -1861,26 +1861,41 @@ def forward_to_mda(report_id):
 def users():
     user = get_user(session['user_phone'])
 
-    # Only SuperAdmin and Admin can view users
-    if user.role not in ['SuperAdmin', 'Admin']:
+    if user is None or user.role not in ['SuperAdmin', 'Admin']:
         flash('Access denied', 'error')
         return redirect(url_for('dashboard'))
 
+    is_super_admin = user.role == 'SuperAdmin'
     search = request.args.get('search', '').strip()
     query = User.query
 
+    # Admins receive a restricted directory without Super Admin accounts.
+    if not is_super_admin:
+        query = query.filter(User.role != 'SuperAdmin')
+
     if search:
         like = f"%{search}%"
-        query = query.filter(
-            or_(
-                User.fullName.ilike(like),
-                User.phoneNumber.ilike(like),
+
+        if is_super_admin:
+            query = query.filter(
+                or_(
+                    User.fullName.ilike(like),
+                    User.phoneNumber.ilike(like),
+                )
             )
-        )
+        else:
+            # Admin search is limited to names, never phone numbers.
+            query = query.filter(User.fullName.ilike(like))
 
     users = query.order_by(User.fullName).all()
-    return render_template('users.html', users=users, search=search, current_user=user)
 
+    return render_template(
+        'users.html',
+        users=users,
+        search=search,
+        current_user=user,
+        is_super_admin=is_super_admin,
+    )
 
 @app.errorhandler(413)
 def handle_request_too_large(error):

@@ -1073,3 +1073,111 @@ for _inherited_test_name in dir(ComplaintCloudinaryTests):
             _inherited_test_name,
             None,
         )
+
+class UsersDirectoryAccessTests(unittest.TestCase):
+
+    def setUp(self):
+        ComplaintCloudinaryTests.setUp(self)
+
+        self.super_admin = app_module.User(
+            phoneNumber="08000000003",
+            fullName="Test Super Admin",
+            password="test-password",
+            role="SuperAdmin",
+        )
+
+        self.other_admin = app_module.User(
+            phoneNumber="08000000005",
+            fullName="Other MDA Admin",
+            password="test-password",
+            role="Admin",
+        )
+
+        app_module.db.session.add_all([
+            self.super_admin,
+            self.other_admin,
+        ])
+        app_module.db.session.commit()
+
+    def tearDown(self):
+        ComplaintCloudinaryTests.tearDown(self)
+
+    def login_as(self, user):
+        with self.client.session_transaction() as session:
+            session["user_phone"] = user.phoneNumber
+            session["user_name"] = user.fullName
+
+    def test_admin_directory_hides_super_admin_and_all_phone_numbers(self):
+        self.login_as(self.admin)
+
+        response = self.client.get("/users")
+
+        self.assertEqual(response.status_code, 200)
+
+        page = response.get_data(as_text=True)
+
+        self.assertIn("View the user directory", page)
+
+        self.assertIn("Test Reporter", page)
+        self.assertIn("Test MDA Admin", page)
+        self.assertIn("Other MDA Admin", page)
+
+        self.assertNotIn("Test Super Admin", page)
+
+        self.assertNotIn(self.reporter.phoneNumber, page)
+        self.assertNotIn(self.admin.phoneNumber, page)
+        self.assertNotIn(self.other_admin.phoneNumber, page)
+        self.assertNotIn(self.super_admin.phoneNumber, page)
+
+        self.assertIn("Read-only directory access", page)
+        self.assertNotIn("Add New User", page)
+        self.assertNotIn("addUserForm", page)
+        self.assertNotIn("editUserForm", page)
+        self.assertNotIn("deleteConfirmModal", page)
+
+    def test_admin_cannot_search_directory_by_phone_number(self):
+        self.login_as(self.admin)
+
+        response = self.client.get(
+            "/users",
+            query_string={"search": self.reporter.phoneNumber},
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        page = response.get_data(as_text=True)
+
+        self.assertNotIn("Test Reporter", page)
+        # The submitted search term may remain in the search input.
+        # It must not produce the matching user's directory record.
+        self.assertIn(
+            f'value="{self.reporter.phoneNumber}"',
+            page,
+        )
+        self.assertNotIn("Test Super Admin", page)
+
+    def test_super_admin_retains_full_directory_and_management_controls(self):
+        self.login_as(self.super_admin)
+
+        response = self.client.get("/users")
+
+        self.assertEqual(response.status_code, 200)
+
+        page = response.get_data(as_text=True)
+
+        self.assertIn("Manage all system users", page)
+
+        self.assertIn("Test Reporter", page)
+        self.assertIn("Test MDA Admin", page)
+        self.assertIn("Other MDA Admin", page)
+        self.assertIn("Test Super Admin", page)
+
+        self.assertIn(self.reporter.phoneNumber, page)
+        self.assertIn(self.admin.phoneNumber, page)
+        self.assertIn(self.other_admin.phoneNumber, page)
+        self.assertIn(self.super_admin.phoneNumber, page)
+
+        self.assertIn("Add New User", page)
+        self.assertIn("addUserForm", page)
+        self.assertIn("editUserForm", page)
+        self.assertIn("deleteConfirmModal", page)
