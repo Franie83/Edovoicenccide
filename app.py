@@ -1981,6 +1981,81 @@ def initialize_database():
                         f"{table_name}.{column_name}"
                     )
 
+    # Optional production Super Admin bootstrap.
+    # Credentials are supplied only through deployment environment variables.
+    if IS_PRODUCTION:
+        bootstrap_phone = os.environ.get(
+            "EDOVOICE_BOOTSTRAP_SUPERADMIN_PHONE", ""
+        ).strip()
+        bootstrap_name = os.environ.get(
+            "EDOVOICE_BOOTSTRAP_SUPERADMIN_NAME", ""
+        ).strip()
+        bootstrap_password = os.environ.get(
+            "EDOVOICE_BOOTSTRAP_SUPERADMIN_PASSWORD", ""
+        )
+
+        bootstrap_values = (
+            bootstrap_phone,
+            bootstrap_name,
+            bootstrap_password,
+        )
+
+        if any(bootstrap_values):
+            if not all(bootstrap_values):
+                raise RuntimeError(
+                    "Super Admin bootstrap requires PHONE, NAME, "
+                    "and PASSWORD."
+                )
+
+            if (
+                len(bootstrap_phone) != 11
+                or not bootstrap_phone.isdigit()
+            ):
+                raise RuntimeError(
+                    "Super Admin bootstrap phone must contain 11 digits."
+                )
+
+            if len(bootstrap_password) < 16:
+                raise RuntimeError(
+                    "Super Admin bootstrap password must be "
+                    "at least 16 characters."
+                )
+
+            existing_admin = db.session.get(User, bootstrap_phone)
+
+            if existing_admin is None:
+                try:
+                    bootstrap_admin = User(
+                        phoneNumber=bootstrap_phone,
+                        fullName=bootstrap_name,
+                        password=generate_password_hash(
+                            bootstrap_password
+                        ),
+                        role="SuperAdmin",
+                    )
+                    db.session.add(bootstrap_admin)
+                    db.session.commit()
+
+                    print(
+                        "Initial Super Admin account created from "
+                        "deployment environment configuration."
+                    )
+                except Exception:
+                    db.session.rollback()
+                    raise
+
+            elif existing_admin.role != "SuperAdmin":
+                print(
+                    "WARNING: Bootstrap phone already belongs to "
+                    "a non-SuperAdmin account. No account changes made."
+                )
+
+            else:
+                print(
+                    "Super Admin account already exists. "
+                    "Existing password and account details unchanged."
+                )
+
     # Install append-only protection after the audit table is ready.
     with db.engine.begin() as connection:
 
