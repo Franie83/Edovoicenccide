@@ -1,3 +1,4 @@
+import hashlib
 from werkzeug.exceptions import RequestEntityTooLarge
 from flask import abort
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify, flash, send_from_directory, Response
@@ -5,8 +6,10 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from datetime import datetime, timedelta
 
-from models import db, User, Report, AuditTrail
+from models import db, User, Report, AuditTrail, DuplicateDecision
 import cloudinary_storage
+import cloudinary.utils
+import cloudinary.api
 from sqlalchemy import or_, text, inspect as sqlalchemy_inspect
 import os
 import secrets
@@ -19,6 +22,7 @@ import subprocess
 import shutil
 import math
 import json
+import difflib
 
 # ========== Path handling for executable ==========
 if getattr(sys, 'frozen', False):
@@ -169,7 +173,7 @@ app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100MB
 
 # Video upload security limits.
 MAX_VIDEO_SIZE_BYTES = 100 * 1024 * 1024
-MAX_VIDEO_DURATION_SECONDS = 120
+MAX_VIDEO_DURATION_SECONDS = 60
 
 
 ALLOWED_VIDEO_EXTENSIONS = {'mp4', 'mov', 'avi', 'mkv', 'webm'}
@@ -296,6 +300,127 @@ def validate_video_file(video_path):
             if stream_durations:
                 duration = max(stream_durations)
 
+        # Fallback for MP4 files without container or stream duration metadata.
+        if (
+            duration is None
+            or not math.isfinite(duration)
+            or duration <= 0
+        ):
+            try:
+                frame_command = [
+                    ffprobe_path,
+                    "-v", "error",
+                    "-select_streams", "v:0",
+                    "-show_frames",
+                    "-show_entries",
+                    "frame=best_effort_timestamp_time",
+                    "-of", "json",
+                    video_path,
+                ]
+
+                frame_result = subprocess.run(
+                    frame_command,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+
+                if frame_result.returncode == 0:
+                    frame_metadata = json.loads(
+                        frame_result.stdout or "{}"
+                    )
+                    frames = frame_metadata.get("frames", [])
+                    timestamps = []
+                    timestamps_valid = len(frames) >= 2
+
+                    for frame in frames:
+                        raw_timestamp = frame.get(
+                            "best_effort_timestamp_time"
+                        )
+
+                        try:
+                            timestamp = float(raw_timestamp)
+                        except (TypeError, ValueError):
+                            timestamps_valid = False
+                            break
+
+                        if not math.isfinite(timestamp):
+                            timestamps_valid = False
+                            break
+
+                        timestamps.append(timestamp)
+
+                    if (
+                        timestamps_valid
+                        and len(timestamps) == len(frames)
+                    ):
+                        intervals = []
+                        monotonic = True
+
+                        for index in range(1, len(timestamps)):
+                            interval = (
+                                timestamps[index] - timestamps[index - 1]
+                            )
+
+                            if interval < 0:
+                                monotonic = False
+                                break
+
+                            if interval > 0:
+                                intervals.append(interval)
+
+                        if monotonic and intervals:
+                            ordered_intervals = sorted(intervals)
+                            middle = len(ordered_intervals) // 2
+
+                            if len(ordered_intervals) % 2 == 0:
+                                median_interval = (
+                                    ordered_intervals[middle - 1]
+                                    + ordered_intervals[middle]
+                                ) / 2.0
+                            else:
+                                median_interval = ordered_intervals[middle]
+
+                            final_interval = (
+                                timestamps[-1] - timestamps[-2]
+                            )
+
+                            tail_interval = max(
+                                median_interval,
+                                final_interval,
+                            )
+
+                            estimated_duration = (
+                                timestamps[-1]
+                                - timestamps[0]
+                                + tail_interval
+                            )
+
+                            if (
+                                math.isfinite(estimated_duration)
+                                and estimated_duration > 0
+                            ):
+                                duration = estimated_duration
+                                print(
+                                    "Video duration estimated from "
+                                    f"{len(frames)} decoded frames: "
+                                    f"{duration:.3f} seconds."
+                                )
+                else:
+                    print(
+                        "FFprobe frame inspection failed: "
+                        f"{(frame_result.stderr or '').strip()[:500]}"
+                    )
+
+            except (
+                subprocess.TimeoutExpired,
+                OSError,
+                ValueError,
+                TypeError,
+            ) as exc:
+                print(f"Frame-duration fallback failed: {exc}")
+
         if (
             duration is None
             or not math.isfinite(duration)
@@ -304,7 +429,7 @@ def validate_video_file(video_path):
             return "The video duration could not be verified."
 
         if duration > MAX_VIDEO_DURATION_SECONDS:
-            return "Video duration must not exceed 120 seconds."
+            return "Video duration must not exceed 60 seconds."
 
         return None
 
@@ -459,6 +584,47 @@ def api_delete_user(phone):
 
 # ========== UPDATED: Improved delete report with better error handling ==========
 # ========== CORRECTED: Delete report with proper audit trail handling ==========
+def get_verified_cloudinary_video(public_id):
+    """Retrieve and verify an authenticated EdoVoice Cloudinary video."""
+    prefix = "edovoice/reports/"
+
+    if (
+        not isinstance(public_id, str)
+        or not public_id.startswith(prefix)
+        or len(public_id) <= len(prefix)
+    ):
+        return None
+
+    try:
+        cloudinary_storage._configure_cloudinary()
+
+        resource = cloudinary.api.resource(
+            public_id,
+            resource_type="video",
+            type="authenticated",
+        )
+
+        if (
+            not isinstance(resource, dict)
+            or resource.get("public_id") != public_id
+            or resource.get("resource_type") != "video"
+            or resource.get("type") != "authenticated"
+        ):
+            return None
+
+        return resource
+
+    except Exception as exc:
+        print(
+            "Cloudinary resource verification failed: "
+            f"{type(exc).__name__}"
+        )
+        return None
+
+
+def verify_cloudinary_public_id(public_id):
+    """Compatibility wrapper for authenticated video verification."""
+    return get_verified_cloudinary_video(public_id)
 @app.route('/api/reports/<report_id>', methods=['DELETE'])
 @login_required
 @role_required('SuperAdmin')
@@ -472,100 +638,64 @@ def delete_report(report_id):
                 'error': 'Report not found',
             }), 404
 
-        # Capture associated paths before deleting the database record.
-        stored_urls = [
-            report.videoUrl,
-            report.resolutionVideoUrl,
-        ]
-
-        safe_paths = {
-            path
-            for path in (
-                stored_video_path(url)
-                for url in stored_urls
-            )
-            if path is not None
-        }
-
-        # Preserve historical accountability records.
-        # Reports with audit history cannot be permanently deleted.
-        audit_count = AuditTrail.query.filter_by(
-            report_id=report.id
-        ).count()
-
-        if audit_count > 0:
+        if report.is_deleted:
             return jsonify({
-                'success': False,
-                'error': (
-                    'This report has an audit history and cannot '
-                    'be permanently deleted.'
-                ),
-                'audit_trail_preserved': True,
-                'audit_entries': audit_count,
-            }), 409
+                'success': True,
+                'message': 'Report was already deleted',
+                'soft_deleted': True,
+            }), 200
 
-        # Reports without audit history may still be deleted.
-        db.session.delete(report)
+        current_user = get_user(session['user_phone'])
+
+        report.is_deleted = True
+        report.deleted_at = datetime.utcnow()
+        report.deleted_by = current_user.phoneNumber if current_user else None
+
+        db.session.add(AuditTrail(
+            report_id=report.id,
+            action='soft_delete',
+            actor_name=(current_user.fullName if current_user else 'Unknown'),
+            timestamp=datetime.utcnow(),
+        ))
+
         db.session.commit()
-
-        # Only remove files after the database commit succeeds.
-        video_deleted = []
-        video_failed = []
-
-        for full_path in safe_paths:
-            try:
-                if os.path.isfile(full_path):
-                    os.remove(full_path)
-                    video_deleted.append(os.path.basename(full_path))
-            except OSError as exc:
-                print(f"Video cleanup failed: {exc}")
-                video_failed.append(os.path.basename(full_path))
 
         return jsonify({
             'success': True,
-            'message': 'Report deleted successfully',
-            'videos_deleted': video_deleted,
-            'videos_failed': video_failed,
-        })
+            'message': 'Report soft-deleted. Evidence retained for audit.',
+            'soft_deleted': True,
+        }), 200
 
-    except Exception as exc:
+    except Exception:
         db.session.rollback()
-        print(f"Report deletion failed: {exc}")
         traceback.print_exc()
-
         return jsonify({
             'success': False,
-            'error': 'Report deletion failed',
+            'error': 'Unable to delete report',
         }), 500
 
-
-# ========== END CORRECTED DELETE REPORT ==========
-
-
-
-# REPORT APIs
 @app.route('/api/reports/<report_id>/status', methods=['POST'])
 @login_required
 @role_required('SuperAdmin', 'Admin')
 def update_status(report_id):
     report = Report.query.get_or_404(report_id)
+    if report.is_deleted:
+        return jsonify({'error': 'Report access denied'}), 404
+
     current = get_user(session['user_phone'])
 
-    if current is None or not (
-        current.role == 'SuperAdmin'
-        or (
-            current.role == 'Admin'
-            and (
-                report.mda_user_id == current.phoneNumber
-                or (
-                    not report.mda_user_id
-                    and report.category == current.fullName
-                )
-            )
-            and report.forwarded_from_user != current.phoneNumber
-        )
-    ):
-        return jsonify({'error': 'Report access denied'}), 404
+    if current is None:
+        return jsonify({'error': 'Report access denied: User not found'}), 404
+
+    if current.role == 'SuperAdmin':
+        pass
+    elif current.role == 'Admin':
+        if report.mda_user_id != current.phoneNumber:
+            return jsonify({'error': 'Report access denied: You are not the assigned MDA'}), 404
+        if report.forwarded_from_user == current.phoneNumber:
+            return jsonify({'error': 'Report access denied: You forwarded this report away'}), 404
+    else:
+        return jsonify({'error': 'Report access denied: Invalid role'}), 404
 
     data = request.get_json(silent=True)
 
@@ -670,24 +800,24 @@ def update_status(report_id):
 @role_required('SuperAdmin', 'Admin')
 def upload_resolution_video(report_id):
     report = Report.query.get_or_404(report_id)
+    if report.is_deleted:
+        return jsonify({'error': 'Report access denied'}), 404
+
     current = get_user(session['user_phone'])
 
     # Preserve the existing report-level authorization rules.
-    if current is None or not (
-        current.role == 'SuperAdmin'
-        or (
-            current.role == 'Admin'
-            and (
-                report.mda_user_id == current.phoneNumber
-                or (
-                    not report.mda_user_id
-                    and report.category == current.fullName
-                )
-            )
-            and report.forwarded_from_user != current.phoneNumber
-        )
-    ):
-        return jsonify({'error': 'Report access denied'}), 404
+    if current is None:
+        return jsonify({'error': 'Report access denied: User not found'}), 404
+
+    if current.role == 'SuperAdmin':
+        pass
+    elif current.role == 'Admin':
+        if report.mda_user_id != current.phoneNumber:
+            return jsonify({'error': 'Report access denied: You are not the assigned MDA'}), 404
+        if report.forwarded_from_user == current.phoneNumber:
+            return jsonify({'error': 'Report access denied: You forwarded this report away'}), 404
+    else:
+        return jsonify({'error': 'Report access denied: Invalid role'}), 404
 
     video_file = request.files.get('resolutionVideo')
 
@@ -939,16 +1069,16 @@ def forgot_password():
             # In production, send SMS via Africa's Talking, Twilio, etc.
             # For demo, we'll log to console and show on screen
             reset_link = url_for('reset_password', token=token, _external=True)
-            print(f"\n🔐 PASSWORD RESET LINK for {phone}: {reset_link}\n")
+            print(f"\nðŸ” PASSWORD RESET LINK for {phone}: {reset_link}\n")
 
             # Flash different messages based on environment
             if app.debug:
-                flash(f'🔐 DEMO MODE: Reset link: {reset_link}', 'success')
+                flash(f'ðŸ” DEMO MODE: Reset link: {reset_link}', 'success')
             else:
-                flash('✅ Password reset link has been sent to your phone via SMS', 'success')
+                flash('âœ… Password reset link has been sent to your phone via SMS', 'success')
         else:
             # Still show success message for security
-            flash('✅ If this phone number exists, a reset link will be sent', 'success')
+            flash('âœ… If this phone number exists, a reset link will be sent', 'success')
 
         return redirect(url_for('forgot_password'))
 
@@ -982,7 +1112,7 @@ def reset_password(token):
         user.password = generate_password_hash(password)
         user.clear_reset_token()  # Remove token after use
 
-        flash('✅ Password reset successful! Please login with your new password.', 'success')
+        flash('âœ… Password reset successful! Please login with your new password.', 'success')
         return redirect(url_for('login'))
 
     return render_template('reset_password.html', token=token)
@@ -999,7 +1129,7 @@ def resend_reset_link():
         reset_link = url_for('reset_password', token=token, _external=True)
 
         # Log for demo
-        print(f"\n🔐 NEW RESET LINK for {phone}: {reset_link}\n")
+        print(f"\nðŸ” NEW RESET LINK for {phone}: {reset_link}\n")
 
         return jsonify({
             'success': True,
@@ -1014,6 +1144,7 @@ def resend_reset_link():
 @app.route('/dashboard')
 @login_required
 def dashboard():
+    session.pop("_flashes", None)  # Clear stale error messages
     user = get_user(session['user_phone'])
     page = request.args.get('page', 1, type=int)
     status = request.args.get('status')
@@ -1021,6 +1152,8 @@ def dashboard():
 
     query = Report.query
 
+
+    query = query.filter(Report.is_deleted.is_(False))
     # SuperAdmin: sees everything
     if user.role == 'SuperAdmin':
         pass
@@ -1078,6 +1211,352 @@ def dashboard():
     )
 
     return render_template('dashboard.html', reports=reports, admin_users=admin_users)
+
+
+
+
+# =========================================================
+# DUPLICATE INCIDENT PREVENTION
+# =========================================================
+
+def _edovoice_duplicate_fingerprint(category, description, latitude, longitude):
+    """Bind a duplicate review to the exact report details checked."""
+    payload = {
+        "category": category.strip().casefold(),
+        "description": " ".join(description.casefold().split()),
+        "latitude": round(float(latitude), 6),
+        "longitude": round(float(longitude), 6),
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _edovoice_distance_metres(lat1, lon1, lat2, lon2):
+    """Calculate great-circle distance between two GPS points."""
+    earth_radius = 6371000.0
+
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    delta_phi = math.radians(lat2 - lat1)
+    delta_lambda = math.radians(lon2 - lon1)
+
+    value = (
+        math.sin(delta_phi / 2) ** 2
+        + math.cos(phi1)
+        * math.cos(phi2)
+        * math.sin(delta_lambda / 2) ** 2
+    )
+
+    value = min(1.0, max(0.0, value))
+    return 2 * earth_radius * math.atan2(
+        math.sqrt(value),
+        math.sqrt(1.0 - value),
+    )
+
+
+def _edovoice_find_duplicate_reports(category, description, latitude, longitude):
+    """
+    Find possible duplicate incidents.
+
+    GPS proximity alone is never sufficient. A candidate must also
+    have a similar description and the same MDA category.
+    """
+    now = datetime.utcnow().timestamp()
+    maximum_age_seconds = 30 * 24 * 60 * 60
+    maximum_distance_metres = 500
+    minimum_similarity = 0.45
+
+    normalized_description = " ".join(description.casefold().split())
+
+    candidates = (
+        Report.query
+        .filter(
+            Report.is_deleted.is_(False),
+            Report.category == category,
+            Report.latitude.isnot(None),
+            Report.longitude.isnot(None),
+        )
+        .all()
+    )
+
+    matches = []
+
+    for report in candidates:
+        try:
+            report_latitude = float(report.latitude)
+            report_longitude = float(report.longitude)
+
+            if (
+                not math.isfinite(report_latitude)
+                or not math.isfinite(report_longitude)
+                or not -90 <= report_latitude <= 90
+                or not -180 <= report_longitude <= 180
+            ):
+                continue
+
+            report_timestamp = report.timestamp
+
+            if isinstance(report_timestamp, datetime):
+                report_timestamp = report_timestamp.timestamp()
+            else:
+                report_timestamp = float(report_timestamp)
+
+            age_seconds = abs(now - report_timestamp)
+
+            if age_seconds > maximum_age_seconds:
+                continue
+
+            distance = _edovoice_distance_metres(
+                latitude,
+                longitude,
+                report_latitude,
+                report_longitude,
+            )
+
+            if distance > maximum_distance_metres:
+                continue
+
+            existing_description = " ".join(
+                (report.description or "").casefold().split()
+            )
+
+            similarity = difflib.SequenceMatcher(
+                None,
+                normalized_description,
+                existing_description,
+            ).ratio()
+
+            if similarity < minimum_similarity:
+                continue
+
+            matches.append({
+                "report": report,
+                "distance": distance,
+                "similarity": similarity,
+                "age": age_seconds,
+            })
+
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+    matches.sort(
+        key=lambda item: (
+            -item["similarity"],
+            item["distance"],
+            item["age"],
+        )
+    )
+
+    return matches[:10]
+
+
+@app.route('/api/reports/check-duplicates', methods=['POST'])
+def check_duplicate_reports():
+    """Check for possible duplicate incidents before video upload."""
+    if 'user_phone' not in session:
+        abort(404)
+
+    current_user = get_user(session['user_phone'])
+
+    if current_user is None or current_user.role != 'User':
+        abort(404)
+
+    data = request.get_json(silent=True) or {}
+
+    category = str(data.get('category') or '').strip()
+    description = str(data.get('description') or '').strip()
+
+    if not category or len(category) > 100:
+        return jsonify({
+            'success': False,
+            'error': 'Select a valid MDA category.',
+        }), 400
+
+    selected_admin = User.query.filter_by(
+        role='Admin',
+        fullName=category,
+    ).first()
+
+    if selected_admin is None:
+        return jsonify({
+            'success': False,
+            'error': 'Selected MDA category is invalid.',
+        }), 400
+
+    if len(description) < 10 or len(description) > 5000:
+        return jsonify({
+            'success': False,
+            'error': 'Description must contain 10 to 5000 characters.',
+        }), 400
+
+    try:
+        latitude = float(data.get('latitude'))
+        longitude = float(data.get('longitude'))
+    except (TypeError, ValueError):
+        return jsonify({
+            'success': False,
+            'error': 'Valid GPS coordinates are required.',
+        }), 400
+
+    if (
+        not math.isfinite(latitude)
+        or not math.isfinite(longitude)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+    ):
+        return jsonify({
+            'success': False,
+            'error': 'GPS coordinates are outside valid ranges.',
+        }), 400
+
+    matches = _edovoice_find_duplicate_reports(
+        category,
+        description,
+        latitude,
+        longitude,
+    )
+
+    candidate_ids = [
+        item["report"].id
+        for item in matches
+    ]
+
+    checked_at = datetime.utcnow().timestamp()
+
+    fingerprint = _edovoice_duplicate_fingerprint(
+        category,
+        description,
+        latitude,
+        longitude,
+    )
+
+    session['duplicate_review'] = {
+        'fingerprint': fingerprint,
+        'candidate_ids': candidate_ids,
+        'checked_at': checked_at,
+        'status': 'review' if candidate_ids else 'clear',
+    }
+
+    # This signed Flask session allowlist grants temporary access
+    # to candidate evidence videos, not to the candidate report pages.
+    session['duplicate_preview_ids'] = candidate_ids
+    session['duplicate_preview_at'] = checked_at
+
+    response_candidates = []
+
+    for item in matches:
+        report = item["report"]
+
+        try:
+            report_date = datetime.fromtimestamp(
+                float(report.timestamp)
+            ).strftime("%d %b %Y, %I:%M %p")
+        except (TypeError, ValueError, OverflowError, OSError):
+            report_date = "Date unavailable"
+
+        response_candidates.append({
+            'id': report.id,
+            'category': report.category,
+            'description': report.description,
+            'status': report.status,
+            'date': report_date,
+            'distance_metres': round(item["distance"]),
+            'similarity_percent': round(item["similarity"] * 100),
+            'video_url': url_for(
+                'protected_report_video',
+                report_id=report.id,
+                video_type='evidence',
+                duplicate_preview='1',
+            ),
+        })
+
+    return jsonify({
+        'success': True,
+        'review_required': bool(candidate_ids),
+        'candidate_count': len(candidate_ids),
+        'candidates': response_candidates,
+        'message': (
+            'Possible matching reports were found. Review them before proceeding.'
+            if candidate_ids
+            else 'No likely matching report was found.'
+        ),
+    })
+
+
+@app.route('/api/reports/duplicate-decision', methods=['POST'])
+def record_duplicate_decision():
+    """Record a resident's confirmation that an incident is the same."""
+    if 'user_phone' not in session:
+        abort(404)
+
+    current_user = get_user(session['user_phone'])
+
+    if current_user is None or current_user.role != 'User':
+        abort(404)
+
+    data = request.get_json(silent=True) or {}
+    report_id = str(data.get('report_id') or '').strip()
+
+    review = session.get('duplicate_review') or {}
+    candidate_ids = review.get('candidate_ids') or []
+    checked_at = review.get('checked_at')
+
+    if (
+        not report_id
+        or report_id not in candidate_ids
+        or not checked_at
+        or datetime.utcnow().timestamp() - float(checked_at) > 600
+    ):
+        return jsonify({
+            'success': False,
+            'error': 'This duplicate review has expired. Please check again.',
+        }), 409
+
+    existing_report = db.session.get(Report, report_id)
+
+    if existing_report is None:
+        return jsonify({
+            'success': False,
+            'error': 'The matching report is no longer available.',
+        }), 404
+
+    try:
+        decision = DuplicateDecision(
+            resident_phone=current_user.phoneNumber,
+            existing_report_id=existing_report.id,
+            decision='same_incident',
+            timestamp=datetime.utcnow(),
+        )
+
+        db.session.add(decision)
+        db.session.commit()
+
+        session.pop('duplicate_review', None)
+        session.pop('duplicate_preview_ids', None)
+        session.pop('duplicate_preview_at', None)
+
+        return jsonify({
+            'success': True,
+            'duplicate_confirmed': True,
+            'submission_blocked': True,
+            'message': (
+                'Submission stopped. You confirmed that this is the same '
+                'incident as the existing report. No new report was created.'
+            ),
+        })
+
+    except Exception:
+        db.session.rollback()
+        traceback.print_exc()
+
+        return jsonify({
+            'success': False,
+            'error': 'Unable to record your decision. Please try again.',
+        }), 500
 
 
 @app.route('/new-report', methods=['GET', 'POST'])
@@ -1141,46 +1620,225 @@ def new_report():
                     'error': 'Description must not exceed 5000 characters.',
                 }), 400
 
-            # Validate optional GPS coordinates.
-            raw_latitude = request.form.get('latitude', '').strip()
-            raw_longitude = request.form.get('longitude', '').strip()
+            # GPS coordinates are mandatory for every new report.
+            raw_latitude = (
+                request.form.get('latitude') or ''
+            ).strip()
+            raw_longitude = (
+                request.form.get('longitude') or ''
+            ).strip()
 
-            latitude = None
-            longitude = None
-
-            if bool(raw_latitude) != bool(raw_longitude):
+            if not raw_latitude or not raw_longitude:
                 return jsonify({
                     'success': False,
-                    'error': 'Latitude and longitude must be supplied together.',
+                    'error': (
+                        'GPS location is required. Enable location services '
+                        'and capture your location before submitting.'
+                    ),
                 }), 400
 
-            if raw_latitude and raw_longitude:
-                try:
-                    latitude = float(raw_latitude)
-                    longitude = float(raw_longitude)
-                except (TypeError, ValueError):
+            try:
+                latitude = float(raw_latitude)
+                longitude = float(raw_longitude)
+            except (TypeError, ValueError):
+                return jsonify({
+                    'success': False,
+                    'error': 'GPS coordinates must be valid numbers.',
+                }), 400
+
+            if (
+                not math.isfinite(latitude)
+                or not math.isfinite(longitude)
+            ):
+                return jsonify({
+                    'success': False,
+                    'error': 'GPS coordinates must be finite numbers.',
+                }), 400
+
+            if not -90 <= latitude <= 90:
+                return jsonify({
+                    'success': False,
+                    'error': 'Latitude must be between -90 and 90.',
+                }), 400
+
+            if not -180 <= longitude <= 180:
+                return jsonify({
+                    'success': False,
+                    'error': 'Longitude must be between -180 and 180.',
+                }), 400
+
+            # Require a recent duplicate review bound to these exact details.
+            review = session.get('duplicate_review') or {}
+            review_age = (
+                datetime.utcnow().timestamp()
+                - float(review.get('checked_at') or 0)
+            )
+
+            fingerprint = _edovoice_duplicate_fingerprint(
+                selected_admin_name,
+                description,
+                latitude,
+                longitude,
+            )
+
+            if (
+                review_age < 0
+                or review_age > 600
+                or review.get('fingerprint') != fingerprint
+            ):
+                return jsonify({
+                    'success': False,
+                    'error': (
+                        'Please check for existing reports again before '
+                        'submitting this incident.'
+                    ),
+                    'duplicate_check_required': True,
+                }), 409
+
+            # Repeat the search to detect reports created after the first check.
+            latest_matches = _edovoice_find_duplicate_reports(
+                selected_admin_name,
+                description,
+                latitude,
+                longitude,
+            )
+
+            latest_ids = [
+                item['report'].id
+                for item in latest_matches
+            ]
+
+            reviewed_ids = review.get('candidate_ids') or []
+
+            if latest_ids != reviewed_ids:
+                session.pop('duplicate_review', None)
+                session.pop('duplicate_preview_ids', None)
+                session.pop('duplicate_preview_at', None)
+
+                return jsonify({
+                    'success': False,
+                    'error': (
+                        'The matching reports have changed. Please review '
+                        'the latest duplicate-check results.'
+                    ),
+                    'duplicate_check_required': True,
+                }), 409
+
+            expected_review_status = (
+                'different_incident'
+                if latest_ids
+                else 'clear'
+            )
+
+            submitted_review_status = (
+                request.form.get('duplicate_review_status') or ''
+            ).strip()
+
+            if submitted_review_status != expected_review_status:
+                return jsonify({
+                    'success': False,
+                    'error': (
+                        'Review the possible matching reports and confirm '
+                        'whether this is a different incident.'
+                    ),
+                    'duplicate_review_required': bool(latest_ids),
+                }), 409
+
+            direct_public_id = (request.form.get('direct_public_id') or '').strip()
+            direct_format    = (request.form.get('direct_format') or '').strip().lower()
+            direct_report_id = (request.form.get('direct_report_id') or '').strip()
+
+            if direct_public_id or direct_report_id or direct_format:
+                if (
+                    not direct_public_id.startswith('edovoice/reports/')
+                    or not direct_report_id.startswith('report-')
+                    or direct_format not in {'mp4', 'mov', 'avi', 'mkv', 'webm'}
+                ):
+                    return jsonify({'success': False, 'error': 'Invalid direct upload metadata.'}), 400
+                if direct_public_id != f'edovoice/reports/{direct_report_id}':
+                    return jsonify({'success': False, 'error': 'Upload metadata mismatch.'}), 400
+                cloudinary_metadata = get_verified_cloudinary_video(
+                    direct_public_id
+                )
+
+                if cloudinary_metadata is None:
                     return jsonify({
                         'success': False,
-                        'error': 'GPS coordinates must be valid numbers.',
+                        'error': 'Uploaded video could not be verified.',
                     }), 400
 
-                if not math.isfinite(latitude) or not math.isfinite(longitude):
+                cloudinary_public_id = direct_public_id
+                cloudinary_upload_confirmed = True
+
+                actual_format = cloudinary_metadata.get("format")
+                actual_bytes = cloudinary_metadata.get("bytes")
+                actual_duration = cloudinary_metadata.get("duration")
+
+                metadata_valid = (
+                    isinstance(actual_format, str)
+                    and actual_format.lower() in ALLOWED_VIDEO_EXTENSIONS
+                    and actual_format.lower() == direct_format
+                    and isinstance(actual_bytes, int)
+                    and not isinstance(actual_bytes, bool)
+                    and 0 < actual_bytes <= MAX_VIDEO_SIZE_BYTES
+                    and isinstance(actual_duration, (int, float))
+                    and not isinstance(actual_duration, bool)
+                    and math.isfinite(actual_duration)
+                    and 0 < actual_duration <= MAX_VIDEO_DURATION_SECONDS
+                )
+
+                if not metadata_valid:
+                    try:
+                        cloudinary_storage.delete_video(
+                            cloudinary_public_id
+                        )
+                        cloudinary_upload_confirmed = False
+                    except Exception as cleanup_error:
+                        print(
+                            "Rejected direct-upload cleanup failed: "
+                            f"{type(cleanup_error).__name__}"
+                        )
+
                     return jsonify({
                         'success': False,
-                        'error': 'GPS coordinates must be finite numbers.',
+                        'error': (
+                            'The uploaded video failed server-side '
+                            'validation. Videos must be an allowed format, '
+                            'no larger than 100 MB, and no longer than '
+                            '60 seconds.'
+                        ),
                     }), 400
 
-                if not -90 <= latitude <= 90:
-                    return jsonify({
-                        'success': False,
-                        'error': 'Latitude must be between -90 and 90.',
-                    }), 400
-
-                if not -180 <= longitude <= 180:
-                    return jsonify({
-                        'success': False,
-                        'error': 'Longitude must be between -180 and 180.',
-                    }), 400
+                report_id = direct_report_id
+                stored_format = actual_format.lower()
+                video_url = f"cloudinary://{cloudinary_public_id}.{stored_format.lower()}"
+                report = Report(
+                    id=report_id,
+                    userPhoneNumber=session['user_phone'],
+                    category=selected_admin_name,
+                    description=description,
+                    videoUrl=video_url,
+                    latitude=latitude,
+                    longitude=longitude,
+                    status='Pending',
+                    mda_user_id=selected_admin.phoneNumber,
+                    mda_assigned=selected_admin.fullName,
+                    forwarded_from_user=None,
+                )
+                db.session.add(report)
+                db.session.add(AuditTrail(
+                    report_id=report.id,
+                    action='submitted',
+                    actor_name=session.get('user_name') or session['user_phone'],
+                    from_name=session.get('user_name') or session['user_phone'],
+                    to_name=selected_admin_name,
+                    timestamp=datetime.utcnow(),
+                ))
+                db.session.commit()
+                session.pop('duplicate_review', None)
+                session.pop('duplicate_preview_ids', None)
+                session.pop('duplicate_preview_at', None)
+                return jsonify({'success': True, 'report_id': report.id})
 
             video_file = request.files.get('video')
 
@@ -1299,6 +1957,10 @@ def new_report():
             # Report and audit record are committed together.
             db.session.commit()
 
+            session.pop('duplicate_review', None)
+            session.pop('duplicate_preview_ids', None)
+            session.pop('duplicate_preview_at', None)
+
             # Cloudinary now holds the video; remove the staging copy.
             try:
                 if video_path and os.path.isfile(video_path):
@@ -1384,6 +2046,11 @@ def new_report():
 @login_required
 def report_card(report_id):
     report = Report.query.get_or_404(report_id)
+
+    if report.is_deleted:
+        _u = get_user(session['user_phone'])
+        if not _u or _u.role != 'SuperAdmin':
+            abort(404)
     current_user = get_user(session['user_phone'])
 
     # Enforce report-level access permissions.
@@ -1482,10 +2149,26 @@ def protected_report_video(report_id, video_type):
         )
 
     elif current_user.role == 'User':
-        allowed = (
+        normal_access = (
             report.userPhoneNumber == current_user.phoneNumber
             and report.forwarded_from_user != current_user.phoneNumber
         )
+
+        preview_ids = session.get('duplicate_preview_ids') or []
+        preview_time = session.get('duplicate_preview_at')
+
+        preview_access = False
+
+        if video_type == 'evidence' and report.id in preview_ids and preview_time:
+            try:
+                preview_age = (
+                    datetime.utcnow().timestamp() - float(preview_time)
+                )
+                preview_access = 0 <= preview_age <= 300
+            except (TypeError, ValueError):
+                preview_access = False
+
+        allowed = normal_access or preview_access
 
     else:
         allowed = False
@@ -1674,6 +2357,8 @@ def map_view():
 
     query = Report.query
 
+
+    query = query.filter(Report.is_deleted.is_(False))
     if current_user.role == 'SuperAdmin':
         pass
 
@@ -1709,9 +2394,21 @@ def map_view():
 
     reports = query.all()
 
-    if reports:
-        lats = [r.latitude for r in reports if r.latitude]
-        lons = [r.longitude for r in reports if r.longitude]
+    # Only reports with valid GPS coordinates belong on this map.
+    # Older reports without coordinates remain available elsewhere.
+    mapped_reports = [
+        r for r in reports
+        if (
+            r.latitude is not None
+            and r.longitude is not None
+            and -90 <= r.latitude <= 90
+            and -180 <= r.longitude <= 180
+        )
+    ]
+
+    if mapped_reports:
+        lats = [r.latitude for r in mapped_reports]
+        lons = [r.longitude for r in mapped_reports]
 
         if lats and lons and len(set(lons)) > 1:
             min_lat, max_lat = min(lats) - 0.01, max(lats) + 0.01
@@ -1725,7 +2422,7 @@ def map_view():
 
     return render_template(
         'map.html',
-        reports=reports,
+        reports=mapped_reports,
         min_lat=min_lat,
         max_lat=max_lat,
         min_lon=min_lon,
@@ -1733,28 +2430,50 @@ def map_view():
     )
 
 
+@app.route('/api/upload-signature', methods=['POST'])
+@login_required
+def generate_upload_signature():
+    import time as _time
+    if not cloudinary_storage.cloudinary_is_configured():
+        return jsonify({'success': False, 'error': 'Upload service is not configured.'}), 503
+    cloudinary_storage._configure_cloudinary()
+    timestamp = int(_time.time())
+    unique_id = uuid.uuid4().hex
+    report_id = f"report-{timestamp}-{unique_id}"
+    public_id = f"edovoice/reports/{report_id}"
+    signature = cloudinary.utils.api_sign_request(
+        {'timestamp': timestamp, 'public_id': public_id, 'type': 'authenticated'},
+        os.environ['CLOUDINARY_API_SECRET'].strip(),
+    )
+    return jsonify({
+        'success': True, 'signature': signature, 'timestamp': timestamp,
+        'public_id': public_id, 'report_id': report_id,
+        'api_key': os.environ['CLOUDINARY_API_KEY'].strip(),
+        'cloud_name': os.environ['CLOUDINARY_CLOUD_NAME'].strip(),
+    }), 200
+
 @app.route('/api/reports/<report_id>/forward-mda', methods=['POST'])
 @login_required
 @role_required('SuperAdmin', 'Admin')
 def forward_to_mda(report_id):
     report = Report.query.get_or_404(report_id)
+    if report.is_deleted:
+        return jsonify({'error': 'Report access denied'}), 404
+
     current = get_user(session['user_phone'])
 
-    if current is None or not (
-        current.role == 'SuperAdmin'
-        or (
-            current.role == 'Admin'
-            and (
-                report.mda_user_id == current.phoneNumber
-                or (
-                    not report.mda_user_id
-                    and report.category == current.fullName
-                )
-            )
-            and report.forwarded_from_user != current.phoneNumber
-        )
-    ):
-        return jsonify({'error': 'Report access denied'}), 404
+    if current is None:
+        return jsonify({'error': 'Report access denied: User not found'}), 404
+
+    if current.role == 'SuperAdmin':
+        pass
+    elif current.role == 'Admin':
+        if report.mda_user_id != current.phoneNumber:
+            return jsonify({'error': 'Report access denied: You are not the assigned MDA'}), 404
+        if report.forwarded_from_user == current.phoneNumber:
+            return jsonify({'error': 'Report access denied: You forwarded this report away'}), 404
+    else:
+        return jsonify({'error': 'Report access denied: Invalid role'}), 404
 
     data = request.get_json(silent=True)
 
@@ -1965,6 +2684,9 @@ def initialize_database():
             "mda_user_id": "VARCHAR(20)",
             "mda_assigned": "VARCHAR(100)",
             "forwarded_from_user": "VARCHAR(20)",
+            "is_deleted": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "deleted_at": "TIMESTAMP",
+            "deleted_by": "VARCHAR(20)",
         },
     }
 
@@ -2153,22 +2875,149 @@ with app.app_context():
 # ===== END WSGI-COMPATIBLE INITIALIZATION =====
 
 
+@app.route('/api/reports/delete-all', methods=['POST'])
+@login_required
+@role_required('SuperAdmin')
+def delete_all_reports():
+    try:
+        reports = Report.query.filter(Report.is_deleted.is_(False)).all()
+        count = len(reports)
+        if count == 0:
+            return jsonify({'success': True, 'message': 'No reports to delete.', 'count': 0})
+
+        current_user = get_user(session['user_phone'])
+        now = datetime.utcnow()
+
+        for report in reports:
+            report.is_deleted = True
+            report.deleted_at = now
+            report.deleted_by = current_user.phoneNumber if current_user else 'System'
+
+            db.session.add(AuditTrail(
+                report_id=report.id,
+                action='soft_delete',
+                actor_name=current_user.fullName if current_user else 'System',
+                details='Bulk delete all reports',
+                timestamp=now,
+            ))
+
+        db.session.commit()
+        return jsonify({'success': True, 'message': f'{count} reports deleted.', 'count': count})
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({'success': False, 'error': 'Failed to delete reports.'}), 500
+
+# ===== AUDIT AND RESTORE (SuperAdmin only) =====
+@app.route('/audit')
+@login_required
+@role_required('SuperAdmin')
+def audit_log():
+    from sqlalchemy import desc
+
+    page = request.args.get('page', 1, type=int)
+    action_filter = (request.args.get('action') or '').strip()
+    report_filter = (request.args.get('report_id') or '').strip()
+    show_deleted = request.args.get('deleted') == '1'
+
+    query = AuditTrail.query
+
+    if action_filter:
+        query = query.filter(AuditTrail.action == action_filter)
+
+    if report_filter:
+        query = query.filter(AuditTrail.report_id == report_filter)
+
+    if show_deleted:
+        deleted_ids = {
+            r.id for r in Report.query.filter(Report.is_deleted.is_(True)).all()
+        }
+        if not deleted_ids:
+            query = query.filter(AuditTrail.id == -1)  # force empty
+        else:
+            query = query.filter(AuditTrail.report_id.in_(deleted_ids))
+
+    entries = query.order_by(desc(AuditTrail.timestamp)).paginate(
+        page=page, per_page=50, error_out=False
+    )
+
+    actions = [
+        row[0]
+        for row in db.session.query(AuditTrail.action).distinct().all()
+    ]
+    actions.sort()
+
+    return render_template(
+        'audit.html',
+        entries=entries,
+        actions=actions,
+        action_filter=action_filter,
+        report_filter=report_filter,
+        show_deleted=show_deleted,
+    )
+
+
+@app.route('/api/reports/<report_id>/restore', methods=['POST'])
+@login_required
+@role_required('SuperAdmin')
+def restore_report(report_id):
+    try:
+        report = db.session.get(Report, report_id)
+
+        if not report:
+            return jsonify({'success': False, 'error': 'Report not found'}), 404
+
+        if not report.is_deleted:
+            return jsonify({
+                'success': True,
+                'message': 'Report is not deleted',
+                'restored': False,
+            }), 200
+
+        current_user = get_user(session['user_phone'])
+
+        report.is_deleted = False
+        report.deleted_at = None
+        report.deleted_by = None
+
+        db.session.add(AuditTrail(
+            report_id=report.id,
+            action='restored',
+            actor_name=(current_user.fullName if current_user else 'Unknown'),
+            timestamp=datetime.utcnow(),
+        ))
+
+        db.session.commit()
+
+        return jsonify({
+            'success': True,
+            'message': 'Report restored',
+            'restored': True,
+        }), 200
+
+    except Exception:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({
+            'success': False,
+            'error': 'Unable to restore report',
+        }), 500
+# ===== END AUDIT AND RESTORE =====
+
 if __name__ == '__main__':
     with app.app_context():
         db.create_all()
 
         print(f"Database type: {db.engine.dialect.name}")
-        print(f"📁 Upload folder: {app.config['UPLOAD_FOLDER']}")
+        print(f"ðŸ“ Upload folder: {app.config['UPLOAD_FOLDER']}")
 
 
 
     print('=' * 50)
-    print('🚀 EdoVoice Server Ready!')
+    print('ðŸš€ EdoVoice Server Ready!')
     print('=' * 50)
-    print(f"Database type: {db.engine.dialect.name}")
-    print(f'📍 Uploads: {app.config["UPLOAD_FOLDER"]}')
-    print(f'📍 Web: http://127.0.0.1:5000')
-    print(f'🔐 Password reset: http://127.0.0.1:5000/forgot-password')
+    print(f'ðŸ“ Web: http://127.0.0.1:5000')
+    print(f'ðŸ” Password reset: http://127.0.0.1:5000/forgot-password')
     print('=' * 50)
 
     # Production deployments must use a production WSGI server.

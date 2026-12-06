@@ -25,7 +25,7 @@
 
         <!-- Report Markers (Normalized Coordinates) - CLICKABLE -->
         {% for report in reports %}
-            {% if report.latitude and report.longitude %}
+            {% if report.latitude is not none and report.longitude is not none and -90 <= report.latitude <= 90 and -180 <= report.longitude <= 180 %}
                 {% set lon_range = (max_lon - min_lon) if (max_lon - min_lon) > 0.001 else 0.01 %}
                 {% set lat_range = (max_lat - min_lat) if (max_lat - min_lat) > 0.001 else 0.01 %}
                 {% set x = ((report.longitude - min_lon) / lon_range) * 700 + 100 %}
@@ -75,7 +75,7 @@
 
     <div class="mt-6 text-center">
         <p class="text-sm text-gray-600">
-            📍 <strong>{{ reports|selectattr('latitude', 'defined')|selectattr('longitude', 'defined')|list|length }}</strong> total reports plotted |
+            📍 <strong>{{ reports|length }}</strong> total reports plotted |
             🗺️ <strong>CLICK markers</strong> to open in Google Maps (Street View)
         </p>
     </div>
@@ -100,7 +100,7 @@
     <h3 class="text-2xl font-bold mb-6">📋 Reports with Location</h3>
     <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {% for report in reports %}
-            {% if report.latitude and report.longitude %}
+            {% if report.latitude is not none and report.longitude is not none and -90 <= report.latitude <= 90 and -180 <= report.longitude <= 180 %}
                 <a href="https://www.google.com/maps?q={{ report.latitude }},{{ report.longitude }}&ll={{ report.latitude }},{{ report.longitude }}&z=17"
                    target="_blank" class="group">
                     <div class="bg-white p-6 rounded-xl shadow-lg hover:shadow-2xl transition-all border-l-4 hover:scale-[1.02] hover:-translate-y-1

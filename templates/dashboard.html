@@ -2,9 +2,18 @@
 {% block content %}
 <div class="flex justify-between items-center mb-8">
     <h2 class="text-4xl font-bold bg-gradient-to-r from-gray-800 to-gray-600 bg-clip-text">📊 Dashboard</h2>
-    <a href="{{ url_for('new_report') }}" class="bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white px-8 py-4 rounded-2xl font-bold text-lg shadow-xl hover:shadow-2xl transition-all transform hover:scale-105">
-        ➕ New Report
-    </a>
+
+    <div class="flex items-center gap-4">
+        {% if session.user_role == 'SuperAdmin' %}
+        <button onclick="deleteAllReports()" class="bg-red-600 hover:bg-red-700 text-white px-6 py-4 rounded-2xl font-bold shadow-xl transition-all transform hover:scale-105">
+            🗑️ Delete All Reports
+        </button>
+        {% endif %}
+
+        <a href="{{ url_for('new_report') }}" class="bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white px-8 py-4 rounded-2xl font-bold text-lg shadow-xl hover:shadow-2xl transition-all transform hover:scale-105">
+            ➕ New Report
+        </a>
+    </div>
 </div>
 
 <!-- Filters -->
@@ -76,26 +85,25 @@
             </p>
 
             {% if session.get('user_role') == 'SuperAdmin' %}
-<div class="mb-4 p-3 bg-gray-50 rounded-2xl border border-gray-200 text-xs text-gray-700">
-  <div class="font-semibold mb-1">Audit Trail:</div>
-  <ul class="space-y-0.5">
-    {% for h in report.history|sort(attribute='timestamp') %}
-      {% if h.action == 'submitted' %}
-        <li>
-          {{ h.actor_name }} ➜ {{ h.to_name }}
-          <span class="text-[10px] text-gray-500">({{ h.timestamp }})</span>
-        </li>
-      {% elif h.action == 'forwarded' %}
-        <li>
-          {{ h.actor_name }}: {{ h.from_name }} ➜ {{ h.to_name }}
-          <span class="text-[10px] text-gray-500">({{ h.timestamp }})</span>
-        </li>
-      {% endif %}
-    {% endfor %}
-  </ul>
-</div>
-{% endif %}
-
+            <div class="mb-4 p-3 bg-gray-50 rounded-2xl border border-gray-200 text-xs text-gray-700">
+              <div class="font-semibold mb-1">Audit Trail:</div>
+              <ul class="space-y-0.5">
+                {% for h in report.history|sort(attribute='timestamp') %}
+                  {% if h.action == 'submitted' %}
+                    <li>
+                      {{ h.actor_name }} ➜ {{ h.to_name }}
+                      <span class="text-[10px] text-gray-500">({{ h.timestamp }})</span>
+                    </li>
+                  {% elif h.action == 'forwarded' %}
+                    <li>
+                      {{ h.actor_name }}: {{ h.from_name }} ➜ {{ h.to_name }}
+                      <span class="text-[10px] text-gray-500">({{ h.timestamp }})</span>
+                    </li>
+                  {% endif %}
+                {% endfor %}
+              </ul>
+            </div>
+            {% endif %}
 
             <!-- Location -->
             {% if report.latitude and report.longitude %}
@@ -160,28 +168,9 @@
                 </div>
                 {% endif %}
 
-                {% if session.get('user_role') in ['SuperAdmin', 'Admin'] %}
-                    <!-- Forward to MDA opens modal -->
-                    <button onclick="openForwardModal('{{ report.id }}')"
-                            class="px-4 py-3 bg-gradient-to-r from-purple-500 to-pink-600 hover:from-purple-600 hover:to-pink-700 text-white rounded-xl text-sm font-bold shadow-lg hover:shadow-xl transition-all hover:scale-105">
-                        🔄 Forward to MDA
-                    </button>
-
-                    {% if report.status == 'Pending' %}
-                        <button onclick="startReport('{{ report.id }}')"
-                                class="flex-1 bg-gradient-to-r from-yellow-500 to-yellow-600 hover:from-yellow-600 hover:to-yellow-700 text-white py-3 px-6 rounded-xl text-sm font-bold shadow-lg hover:shadow-xl transition-all">
-                            🚧 Start
-                        </button>
-                    {% elif report.status == 'In Progress' %}
-                        <button onclick="completeReport('{{ report.id }}')"
-                                class="flex-1 bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-600 hover:to-green-700 text-white py-3 px-6 rounded-xl text-sm font-bold shadow-lg hover:shadow-xl transition-all">
-                            ✅ Complete
-                        </button>
-                    {% endif %}
-                {% endif %}
                 {% if session.get('user_role') == 'SuperAdmin' %}
                 <button onclick="deleteReport('{{ report.id }}')"
-                        class="mt-2 text-sm text-red-600 hover:text-red-800 font-semibold">
+                        class="px-4 py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl text-sm font-bold shadow-lg hover:shadow-xl transition-all hover:scale-105">
                     🗑️ Delete
                 </button>
                 {% endif %}
@@ -290,36 +279,6 @@ function closeForwardModal() {
     currentReportId = null;
 }
 
-async function startReport(reportId) {
-    if (confirm('🚧 Mark this report as "In Progress"?')) {
-        const response = await fetch(`/api/reports/${reportId}/status`, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({status: 'In Progress'})
-        });
-        if (response.ok) {
-            location.reload();
-        } else {
-            alert('❌ Error updating status');
-        }
-    }
-}
-
-async function completeReport(reportId) {
-    if (confirm('✅ Mark this report as "Completed"? (Upload completion video in details page first)')) {
-        const response = await fetch(`/api/reports/${reportId}/status`, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({status: 'Completed'})
-        });
-        if (response.ok) {
-            location.reload();
-        } else {
-            alert('❌ Please use "View Details" → Complete with video first');
-        }
-    }
-}
-
 // Forward to MDA via dropdown
 document.addEventListener('DOMContentLoaded', () => {
     const forwardForm = document.getElementById('forward-form');
@@ -386,6 +345,22 @@ async function deleteReport(reportId) {
         }
     } catch (e) {
         alert('Network error while deleting');
+    }
+}
+
+async function deleteAllReports() {
+    if (!confirm('Are you absolutely sure you want to delete ALL reports? This action will soft-delete them from the dashboard.')) return;
+    try {
+        const res = await fetch('/api/reports/delete-all', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+            alert(data.message);
+            window.location.reload();
+        } else {
+            alert('Error: ' + data.error);
+        }
+    } catch (e) {
+        alert('Network error');
     }
 }
 </script>

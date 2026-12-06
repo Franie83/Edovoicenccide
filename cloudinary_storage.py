@@ -1,4 +1,4 @@
-﻿"""Private Cloudinary video storage and streaming helpers for EdoVoice."""
+"""Private Cloudinary video storage and streaming helpers for EdoVoice."""
 
 import os
 import re
@@ -17,10 +17,14 @@ _HTTP_POOL = urllib3.PoolManager(
     block=True,
 )
 
-_CONNECT_TIMEOUT = 5.0
+_CONNECT_TIMEOUT = 60.0
 _READ_TIMEOUT = 30.0
+_UPLOAD_READ_TIMEOUT = 180.0
 _SIGNED_URL_LIFETIME_SECONDS = 300
 _STREAM_CHUNK_SIZE = 64 * 1024
+
+# Cloudinary requires every chunk except the last to be > 5 MB.
+_UPLOAD_CHUNK_SIZE = 6000000  # 6 MB
 
 _ALLOWED_FORMATS = {
     "mp4",
@@ -90,7 +94,9 @@ def upload_video(file_path, public_id):
     """
     Upload a locally validated video as an authenticated Cloudinary asset.
 
-    Returns safe asset metadata. Never returns a delivery URL.
+    Uses Cloudinary's chunked upload (upload_large) so that a single
+    network stall does not abort the whole transfer. Returns safe asset
+    metadata. Never returns a delivery URL.
     """
     if not isinstance(file_path, str) or not os.path.isfile(file_path):
         raise ValueError("The video file does not exist.")
@@ -99,15 +105,39 @@ def upload_video(file_path, public_id):
 
     _configure_cloudinary()
 
-    result = cloudinary.uploader.upload_large(
-        file_path,
-        resource_type="video",
-        type="authenticated",
-        public_id=public_id,
-        overwrite=False,
-        unique_filename=False,
-        use_filename=False,
-        chunk_size=6_000_000,
+    file_size = os.path.getsize(file_path)
+    upload_started = time.monotonic()
+
+    try:
+        result = cloudinary.uploader.upload_large(
+            file_path,
+            resource_type="video",
+            type="authenticated",
+            public_id=public_id,
+            overwrite=False,
+            unique_filename=False,
+            use_filename=False,
+            chunk_size=_UPLOAD_CHUNK_SIZE,
+            timeout=_UPLOAD_READ_TIMEOUT,
+        )
+    except Exception as exc:
+        elapsed = time.monotonic() - upload_started
+        size_mb = file_size / (1024 * 1024)
+
+        print(
+            "Cloudinary video upload failed after "
+            f"{elapsed:.1f} seconds "
+            f"({size_mb:.2f} MB): {type(exc).__name__}"
+        )
+        raise
+
+    elapsed = time.monotonic() - upload_started
+    size_mb = file_size / (1024 * 1024)
+
+    print(
+        "Cloudinary video upload completed in "
+        f"{elapsed:.1f} seconds "
+        f"({size_mb:.2f} MB)."
     )
 
     if (

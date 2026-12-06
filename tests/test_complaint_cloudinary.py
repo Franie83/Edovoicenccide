@@ -89,6 +89,36 @@ class ComplaintCloudinaryTests(unittest.TestCase):
         self.context.pop()
 
     def submit_report(self, description="A valid test complaint description"):
+        # Perform the same duplicate check required by the production workflow.
+        duplicate_response = self.client.post(
+            "/api/reports/check-duplicates",
+            json={
+                "category": "Test MDA Admin",
+                "description": description,
+                "latitude": 6.3350,
+                "longitude": 5.6037,
+            },
+        )
+
+        if duplicate_response.status_code != 200:
+            raise AssertionError(
+                "Duplicate check failed: "
+                f"{duplicate_response.status_code} "
+                f"{duplicate_response.get_data(as_text=True)}"
+            )
+
+        duplicate_result = duplicate_response.get_json() or {}
+
+        if not duplicate_result.get("success"):
+            raise AssertionError(
+                f"Duplicate check unsuccessful: {duplicate_result}"
+            )
+
+        if duplicate_result.get("review_required"):
+            raise AssertionError(
+                "Unexpected duplicate candidates in isolated Cloudinary test."
+            )
+
         return self.client.post(
             "/new-report",
             data={
@@ -96,6 +126,7 @@ class ComplaintCloudinaryTests(unittest.TestCase):
                 "description": description,
                 "latitude": "6.3350",
                 "longitude": "5.6037",
+                "duplicate_review_status": "clear",
                 "video": (
                     io.BytesIO(b"mock video content"),
                     "complaint.mp4",
@@ -103,6 +134,79 @@ class ComplaintCloudinaryTests(unittest.TestCase):
             },
             content_type="multipart/form-data",
         )
+
+    def submit_direct_report(
+        self,
+        metadata,
+        direct_format="mp4",
+        report_id="report-direct-test-001",
+    ):
+        description = "A valid direct upload test complaint"
+
+        duplicate_response = self.client.post(
+            "/api/reports/check-duplicates",
+            json={
+                "category": "Test MDA Admin",
+                "description": description,
+                "latitude": 6.3350,
+                "longitude": 5.6037,
+            },
+        )
+
+        if duplicate_response.status_code != 200:
+            raise AssertionError(
+                "Duplicate check failed: "
+                f"{duplicate_response.status_code} "
+                f"{duplicate_response.get_data(as_text=True)}"
+            )
+
+        public_id = metadata.get("public_id")
+        if (
+            not isinstance(public_id, str)
+            or not public_id.startswith("edovoice/reports/")
+        ):
+            raise AssertionError(
+                "Direct-upload test metadata has an invalid public_id."
+            )
+
+        report_id = public_id.rsplit("/", 1)[-1]
+
+
+        with patch.object(
+            app_module.cloudinary.api,
+            "resource",
+            return_value=metadata,
+        ) as resource_mock, patch.object(
+            app_module.cloudinary_storage,
+            "_configure_cloudinary",
+        ):
+            response = self.client.post(
+                "/new-report",
+                data={
+                    "category": "Test MDA Admin",
+                    "description": description,
+                    "latitude": "6.3350",
+                    "longitude": "5.6037",
+                    "duplicate_review_status": "clear",
+                    "direct_public_id": public_id,
+                    "direct_format": direct_format,
+                    "direct_report_id": report_id,
+                },
+                content_type="multipart/form-data",
+            )
+
+        return response, resource_mock
+
+    @staticmethod
+    def valid_direct_metadata(public_id):
+        return {
+            "public_id": public_id,
+            "resource_type": "video",
+            "type": "authenticated",
+            "format": "mp4",
+            "bytes": 1024,
+            "duration": 5,
+        }
 
     def prepare_valid_video(self):
         return (
@@ -324,6 +428,134 @@ class ComplaintCloudinaryTests(unittest.TestCase):
             [],
             "Staging video should be removed after format rejection.",
         )
+
+
+    def test_direct_cloudinary_upload_saves_report_and_audit(self):
+        report_id = "report-direct-valid-001"
+        public_id = f"edovoice/reports/{report_id}"
+        metadata = self.valid_direct_metadata(public_id)
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, resource_mock = self.submit_direct_report(metadata)
+
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertTrue(response.get_json()["success"])
+        self.assertEqual(response.get_json()["report_id"], report_id)
+
+        resource_mock.assert_called_once_with(
+            public_id,
+            resource_type="video",
+            type="authenticated",
+        )
+        delete_mock.assert_not_called()
+
+        report = app_module.Report.query.get(report_id)
+        self.assertIsNotNone(report)
+        self.assertEqual(
+            report.videoUrl,
+            f"cloudinary://{public_id}.mp4",
+        )
+        self.assertEqual(report.latitude, 6.3350)
+        self.assertEqual(report.longitude, 5.6037)
+        self.assertEqual(report.mda_user_id, self.admin.phoneNumber)
+
+        audit = app_module.AuditTrail.query.filter_by(
+            report_id=report_id,
+            action="submitted",
+        ).first()
+        self.assertIsNotNone(audit)
+
+    def test_direct_cloudinary_upload_rejects_file_over_100_mb(self):
+        report_id = "report-direct-oversize-001"
+        public_id = f"edovoice/reports/{report_id}"
+        metadata = self.valid_direct_metadata(public_id)
+        metadata["bytes"] = app_module.MAX_VIDEO_SIZE_BYTES + 1
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, _ = self.submit_direct_report(metadata)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()["success"])
+        delete_mock.assert_called_once_with(public_id)
+        self.assertIsNone(app_module.Report.query.get(report_id))
+
+    def test_direct_cloudinary_upload_rejects_video_over_60_seconds(self):
+        report_id = "report-direct-duration-001"
+        public_id = f"edovoice/reports/{report_id}"
+        metadata = self.valid_direct_metadata(public_id)
+        metadata["duration"] = 61
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, _ = self.submit_direct_report(metadata)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()["success"])
+        delete_mock.assert_called_once_with(public_id)
+        self.assertIsNone(app_module.Report.query.get(report_id))
+
+    def test_direct_cloudinary_upload_rejects_format_mismatch(self):
+        report_id = "report-direct-format-001"
+        public_id = f"edovoice/reports/{report_id}"
+        metadata = self.valid_direct_metadata(public_id)
+        metadata["format"] = "mov"
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, _ = self.submit_direct_report(
+                metadata,
+                direct_format="mp4",
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()["success"])
+        delete_mock.assert_called_once_with(public_id)
+        self.assertIsNone(app_module.Report.query.get(report_id))
+
+    def test_direct_cloudinary_upload_rejects_missing_size_metadata(self):
+        report_id = "report-direct-missing-size-001"
+        public_id = f"edovoice/reports/{report_id}"
+        metadata = self.valid_direct_metadata(public_id)
+        metadata.pop("bytes")
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, _ = self.submit_direct_report(metadata)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()["success"])
+        delete_mock.assert_called_once_with(public_id)
+        self.assertIsNone(app_module.Report.query.get(report_id))
+
+    def test_direct_cloudinary_upload_does_not_delete_unverified_asset(self):
+        report_id = "report-direct-unverified-001"
+        public_id = f"edovoice/reports/{report_id}"
+        metadata = self.valid_direct_metadata(public_id)
+        metadata["type"] = "upload"
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, resource_mock = self.submit_direct_report(metadata)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()["success"])
+        resource_mock.assert_called_once()
+        delete_mock.assert_not_called()
+        self.assertIsNone(app_module.Report.query.get(report_id))
 
 
 class ResolutionVideoPlaybackTests(unittest.TestCase):

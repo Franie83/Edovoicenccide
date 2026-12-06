@@ -91,13 +91,46 @@
                     </button>
                 </div>
 
+
+                <!-- Duplicate Incident Review -->
+                <div id="duplicate-review" class="hidden space-y-4 p-5 rounded-2xl border-2 border-amber-300 bg-amber-50">
+                    <div>
+                        <h3 class="font-bold text-amber-900 text-lg">
+                            Possible Similar Reports Found
+                        </h3>
+                        <p class="text-sm text-amber-800 mt-1">
+                            Review the reports below. If one describes this same incident,
+                            select Same Incident. Otherwise confirm that this is a different incident.
+                        </p>
+                    </div>
+
+                    <div id="duplicate-candidates" class="space-y-4"></div>
+
+<div id="duplicate-decision-message" class="text-sm font-semibold" aria-live="polite"></div>
+
+                    <button
+                        type="button"
+                        id="different-incident"
+                        class="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-3 px-5 rounded-xl font-bold">
+                        This Is a Different Incident — Continue
+                    </button>
+                </div>
+
+                <!-- Upload progress (outside duplicate-review so it is always visible) -->
+                <div id="upload-progress" class="hidden mt-4">
+                    <div class="w-full bg-gray-200 rounded-full h-3 overflow-hidden">
+                        <div id="upload-progress-bar" class="h-3 bg-emerald-500 transition-all" style="width:0%"></div>
+                    </div>
+                    <p id="upload-progress-text" class="text-sm text-gray-600 mt-1">Uploading video... 0%</p>
+                </div>
+
                 <!-- Submit Button -->
                 <button id="submit-report" class="w-full bg-gradient-to-r from-emerald-500 to-green-600 text-white py-4 px-6 rounded-2xl font-bold text-xl shadow-2xl hover:shadow-3xl hover:from-emerald-600 hover:to-green-700 transition-all transform hover:scale-105 disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none" disabled>
                     🚀 Submit Report
                 </button>
 
                 <div class="text-xs text-gray-500 text-center">
-                    <span class="font-medium">Required:</span> Video + Category + Description (10+ chars)
+                    <span class="font-medium">Required:</span> Video + Category + Description (10+ characters) + GPS + Duplicate review
                 </div>
             </div>
         </div>
@@ -110,196 +143,864 @@ let recordedChunks = [];
 let stream = null;
 let recordingTimer = null;
 let seconds = 0;
-let currentLat = null, currentLng = null;
+
+let currentLat = null;
+let currentLng = null;
+
 let isVideoReady = false;
 let recordedBlob = null;
+let recordedFileName = "report_video.webm";
 
-// 🔥 Check submit button state
+let reviewState = "unchecked";
+let duplicateCandidates = [];
+let submissionInProgress = false;
+
+const byId = (id) => document.getElementById(id);
+
+function showMessage(message, color = "text-gray-700") {
+    const element = byId("duplicate-decision-message");
+    if (!element) return;
+
+    element.className = "text-sm font-semibold " + color;
+    element.textContent = message;
+}
+
+function invalidateDuplicateReview(message = "") {
+    reviewState = "unchecked";
+    duplicateCandidates = [];
+
+    byId("duplicate-review").classList.add("hidden");
+    byId("duplicate-candidates").replaceChildren();
+
+    if (message) {
+        showMessage(message, "text-amber-800");
+    }
+
+    checkSubmitReady();
+}
+
+function hasValidGPS() {
+    return (
+        Number.isFinite(currentLat) &&
+        Number.isFinite(currentLng) &&
+        currentLat >= -90 &&
+        currentLat <= 90 &&
+        currentLng >= -180 &&
+        currentLng <= 180
+    );
+}
+
+function baseFormReady() {
+    const category = byId("category").value.trim();
+    const description = byId("description").value.trim();
+
+    return (
+        isVideoReady &&
+        !!recordedBlob &&
+        !!category &&
+        description.length >= 10 &&
+        hasValidGPS()
+    );
+}
+
 function checkSubmitReady() {
-    const category = document.getElementById('category').value.trim();
-    const description = document.getElementById('description').value.trim();
-    const submitBtn = document.getElementById('submit-report');
+    const button = byId("submit-report");
 
-    const ready = isVideoReady && category && description.length >= 10;
+    const ready = baseFormReady() &&
+        !submissionInProgress &&
+        reviewState !== "reviewing";
 
-    submitBtn.disabled = !ready;
-    if (ready) {
-        submitBtn.innerHTML = '🚀 Submit Report ✓';
+    button.disabled = !ready;
+
+    if (submissionInProgress) {
+        button.textContent = "Please wait...";
+    } else if (!hasValidGPS()) {
+        button.textContent = "Waiting for GPS Location";
+    } else if (reviewState === "different_incident") {
+        button.textContent = "Review Again";
     } else {
-        submitBtn.innerHTML = '🚀 Submit Report';
+        button.textContent = "Check for Similar Reports";
     }
 }
 
-// Initialize camera
-async function initCamera() {
-    try {
-        stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
-            audio: true
-        });
-        document.getElementById('preview').srcObject = stream;
-    } catch(err) {
-        alert('Camera access denied. Please allow camera access.');
+// ---------------------------------------------------------
+// GPS: automatically request on page load
+// ---------------------------------------------------------
+
+function requestLocation() {
+    const display = byId("location-display");
+    const button = byId("get-location");
+
+    if (!navigator.geolocation) {
+        display.textContent = "This browser does not support GPS location.";
+        checkSubmitReady();
+        return;
     }
-}
 
-// Start recording
-document.getElementById('start-record').addEventListener('click', () => {
-    recordedChunks = [];
-    mediaRecorder = new MediaRecorder(stream, {
-        mimeType: 'video/webm;codecs=vp9'
-    });
+    button.disabled = true;
+    button.textContent = "Detecting GPS Location...";
 
-    mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-            recordedChunks.push(event.data);
-        }
-    };
+    display.textContent = "Requesting GPS permission. Please allow location access.";
 
-    mediaRecorder.onstop = () => {
-        recordedBlob = new Blob(recordedChunks, { type: 'video/mp4' });
-        document.getElementById('recorded-video').src = URL.createObjectURL(recordedBlob);
-        document.getElementById('recorded-section').classList.remove('hidden');
-        document.getElementById('stop-controls').classList.add('hidden');
-        document.getElementById('recording-indicator').classList.add('hidden');
-    };
-
-    mediaRecorder.start(100);
-    document.getElementById('start-record').classList.add('hidden');
-    document.getElementById('stop-controls').classList.remove('hidden');
-    document.getElementById('recording-indicator').classList.remove('hidden');
-
-    // Timer
-    // Timer with 60s hard limit
-seconds = 0;
-document.getElementById('timer').classList.remove('hidden');
-recordingTimer = setInterval(() => {
-    seconds++;
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    document.getElementById('timer').textContent =
-        `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-
-    // ⏱️ Auto-stop at 60 seconds
-    if (seconds >= 60 && mediaRecorder && mediaRecorder.state === 'recording') {
-        mediaRecorder.stop();              // stop capture
-        clearInterval(recordingTimer);     // stop timer
-        document.getElementById('timer').classList.add('hidden');
-        alert('⏱️ Maximum recording length is 60 seconds. Recording stopped.');
-    }
-}, 1000);
-
-});
-
-// Stop recording
-document.getElementById('stop-record').addEventListener('click', () => {
-    if (mediaRecorder && mediaRecorder.state === 'recording') {
-        mediaRecorder.stop();
-    }
-    clearInterval(recordingTimer);
-    document.getElementById('timer').classList.add('hidden');
-});
-
-// "Use This"
-document.getElementById('use-recording').addEventListener('click', () => {
-    console.log('✅ Video confirmed, size:', recordedBlob?.size);
-    isVideoReady = true;
-    checkSubmitReady();
-    alert('✅ Video ready! Fill category & description to submit.');
-});
-
-// Re-record
-document.getElementById('re-record').addEventListener('click', () => {
-    isVideoReady = false;
-    recordedChunks = [];
-    document.getElementById('recorded-section').classList.add('hidden');
-    document.getElementById('start-record').classList.remove('hidden');
-    checkSubmitReady();
-
-    document.getElementById('preview').srcObject = stream;
-});
-
-// Location
-document.getElementById('get-location').addEventListener('click', () => {
     navigator.geolocation.getCurrentPosition(
-        (pos) => {
-            currentLat = pos.coords.latitude;
-            currentLng = pos.coords.longitude;
-            document.getElementById('location-display').innerHTML =
-                `📍 ${currentLat.toFixed(6)}, ${currentLng.toFixed(6)}<br><span class="text-green-600 font-bold">✅ Location captured</span>`;
+        (position) => {
+            const latitude = position.coords.latitude;
+            const longitude = position.coords.longitude;
+
+            if (
+                !Number.isFinite(latitude) ||
+                !Number.isFinite(longitude) ||
+                latitude < -90 ||
+                latitude > 90 ||
+                longitude < -180 ||
+                longitude > 180
+            ) {
+                currentLat = null;
+                currentLng = null;
+                display.textContent = "The browser returned invalid coordinates.";
+            } else {
+                const changed =
+                    currentLat !== latitude || currentLng !== longitude;
+
+                currentLat = latitude;
+                currentLng = longitude;
+
+                if (changed) {
+                    invalidateDuplicateReview(
+                        "Location updated. Duplicate screening must be repeated."
+                    );
+                }
+
+                display.textContent =
+                    `${latitude.toFixed(6)}, ${longitude.toFixed(6)} — GPS captured.`;
+
+                display.className =
+                    "p-4 bg-green-50 rounded-2xl border-2 border-green-200 text-sm shadow-inner text-green-800 font-semibold";
+            }
+
+            button.disabled = false;
+            button.textContent = "Refresh My Location";
+            checkSubmitReady();
         },
-        () => {
-            document.getElementById('location-display').innerHTML =
-                '<span class="text-red-500">❌ Location access denied</span>';
+        (error) => {
+            currentLat = null;
+            currentLng = null;
+
+            let message = "Unable to obtain GPS location.";
+
+            if (error.code === error.PERMISSION_DENIED) {
+                message = "Location permission denied. Enable location access in your browser and retry.";
+            } else if (error.code === error.POSITION_UNAVAILABLE) {
+                message = "GPS location is unavailable. Check your device location settings.";
+            } else if (error.code === error.TIMEOUT) {
+                message = "GPS request timed out. Please retry.";
+            }
+
+            display.textContent = message;
+            display.className =
+                "p-4 bg-red-50 rounded-2xl border-2 border-red-200 text-sm shadow-inner text-red-700";
+
+            button.disabled = false;
+            button.textContent = "Retry GPS Location";
+            checkSubmitReady();
+        },
+        {
+            enableHighAccuracy: true,
+            timeout: 30000,
+            maximumAge: 0
         }
     );
-});
+}
 
-// Submit
-document.getElementById('submit-report').addEventListener('click', async (e) => {
-    e.preventDefault();
+byId("get-location").addEventListener("click", requestLocation);
 
-    if (!isVideoReady || !recordedBlob) {
-        alert('❌ Please record video and click "✅ Use This" first!');
+// ---------------------------------------------------------
+// Camera
+// ---------------------------------------------------------
+
+async function initCamera() {
+    try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw new Error("Camera access requires HTTPS or localhost.");
+        }
+
+        stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+                facingMode: { ideal: "environment" },
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
+            },
+            audio: true
+        });
+
+        byId("preview").srcObject = stream;
+        byId("start-record").disabled = false;
+
+    } catch (error) {
+        console.error("Camera initialization failed:", error);
+
+        byId("start-record").disabled = true;
+
+        alert(
+            "Camera access is unavailable. Please allow camera and microphone access, then reload this page."
+        );
+    }
+}
+
+// ---------------------------------------------------------
+// Recording format detection
+// ---------------------------------------------------------
+
+function getSupportedRecordingMimeType() {
+    const candidates = [
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp8,opus",
+        "video/webm",
+        "video/mp4"
+    ];
+
+    if (!window.MediaRecorder) {
+        throw new Error("Video recording is not supported by this browser.");
+    }
+
+    return candidates.find(
+        type => MediaRecorder.isTypeSupported(type)
+    ) || "";
+}
+
+function extensionForMimeType(mimeType) {
+    const mime = (mimeType || "").toLowerCase();
+
+    if (mime.includes("mp4")) return "mp4";
+    if (mime.includes("quicktime")) return "mov";
+    if (mime.includes("webm")) return "webm";
+
+    return "webm";
+}
+
+// ---------------------------------------------------------
+// Start recording
+// ---------------------------------------------------------
+
+byId("start-record").addEventListener("click", () => {
+    if (!stream) {
+        alert("Camera is not ready. Please allow camera access.");
         return;
     }
-
-    const category = document.getElementById('category').value.trim();
-    const description = document.getElementById('description').value.trim();
-
-    if (!category) {
-        alert('❌ Please select a category!');
-        return;
-    }
-
-    if (description.length < 10) {
-        alert('❌ Description must be at least 10 characters!');
-        return;
-    }
-
-    const formData = new FormData();
-    formData.append('video', recordedBlob, 'report_video.mp4');
-    formData.append('category', category);
-    formData.append('description', description);
-    if (currentLat !== null && currentLng !== null) {
-        formData.append('latitude', currentLat);
-        formData.append('longitude', currentLng);
-    }
-
-    const submitBtn = document.getElementById('submit-report');
-    submitBtn.innerHTML = '⏳ Uploading Video...';
-    submitBtn.disabled = true;
 
     try {
-        console.log('📤 Uploading video, size:', recordedBlob.size);
-        const response = await fetch('/new-report', {
-            method: 'POST',
-            body: formData
+        recordedChunks = [];
+        recordedBlob = null;
+        isVideoReady = false;
+
+        invalidateDuplicateReview();
+
+        const mimeType = getSupportedRecordingMimeType();
+
+        mediaRecorder = new MediaRecorder(
+            stream,
+            mimeType ? { mimeType } : undefined
+        );
+
+        mediaRecorder.ondataavailable = (event) => {
+            if (event.data && event.data.size > 0) {
+                recordedChunks.push(event.data);
+            }
+        };
+
+        mediaRecorder.onerror = (event) => {
+            console.error("MediaRecorder error:", event);
+            alert("Video recording failed. Please try again.");
+        };
+
+        mediaRecorder.onstop = () => {
+            const actualMimeType =
+                mediaRecorder.mimeType ||
+                (recordedChunks[0] && recordedChunks[0].type) ||
+                "video/webm";
+
+            recordedBlob = new Blob(
+                recordedChunks,
+                { type: actualMimeType }
+            );
+
+            recordedFileName =
+                "report_video." + extensionForMimeType(actualMimeType);
+
+            byId("recorded-video").src =
+                URL.createObjectURL(recordedBlob);
+
+            byId("recorded-section").classList.remove("hidden");
+            byId("stop-controls").classList.add("hidden");
+            byId("recording-indicator").classList.add("hidden");
+
+            byId("start-record").classList.remove("hidden");
+
+            if (!recordedBlob.size) {
+                isVideoReady = false;
+                alert("The recording is empty. Please record again.");
+            }
+
+            checkSubmitReady();
+        };
+
+        mediaRecorder.start(100);
+
+        byId("start-record").classList.add("hidden");
+        byId("stop-controls").classList.remove("hidden");
+        byId("recording-indicator").classList.remove("hidden");
+
+        seconds = 0;
+        byId("timer").classList.remove("hidden");
+
+        recordingTimer = setInterval(() => {
+            seconds++;
+
+            const mins = Math.floor(seconds / 60);
+            const secs = seconds % 60;
+
+            byId("timer").textContent =
+                `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+
+            if (
+                seconds >= 60 &&
+                mediaRecorder &&
+                mediaRecorder.state === "recording"
+            ) {
+                mediaRecorder.stop();
+                clearInterval(recordingTimer);
+                byId("timer").classList.add("hidden");
+
+                alert("Maximum recording length is 60 seconds.");
+            }
+        }, 1000);
+
+    } catch (error) {
+        console.error(error);
+        alert("Unable to start video recording: " + error.message);
+    }
+});
+
+// ---------------------------------------------------------
+// Stop recording
+// ---------------------------------------------------------
+
+byId("stop-record").addEventListener("click", () => {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+    }
+
+    clearInterval(recordingTimer);
+    byId("timer").classList.add("hidden");
+});
+
+// ---------------------------------------------------------
+// Confirm recording
+// ---------------------------------------------------------
+
+byId("use-recording").addEventListener("click", () => {
+    if (!recordedBlob || !recordedBlob.size) {
+        alert("Please make a valid recording first.");
+        return;
+    }
+
+    isVideoReady = true;
+
+    checkSubmitReady();
+
+    alert("Video ready. Complete the required fields and check for similar reports.");
+});
+
+// ---------------------------------------------------------
+// Re-record
+// ---------------------------------------------------------
+
+byId("re-record").addEventListener("click", () => {
+    isVideoReady = false;
+    recordedBlob = null;
+    recordedChunks = [];
+
+    invalidateDuplicateReview();
+
+    byId("recorded-section").classList.add("hidden");
+    byId("start-record").classList.remove("hidden");
+
+    if (stream) {
+        byId("preview").srcObject = stream;
+    }
+
+    checkSubmitReady();
+});
+
+// ---------------------------------------------------------
+// Duplicate candidate display
+// ---------------------------------------------------------
+
+function createCandidateCard(candidate) {
+    const card = document.createElement("div");
+    card.className = "bg-white rounded-xl border border-amber-200 p-4 space-y-3";
+
+    const heading = document.createElement("h4");
+    heading.className = "font-bold text-gray-900";
+    heading.textContent = candidate.category || "Similar report";
+
+    const description = document.createElement("p");
+    description.className = "text-sm text-gray-700 whitespace-pre-wrap";
+    description.textContent = candidate.description || "No description available.";
+
+    const metadata = document.createElement("p");
+    metadata.className = "text-xs text-gray-500";
+
+    const distance = Number(candidate.distance_metres);
+    const similarity = Number(candidate.similarity_percent);
+
+    const details = [];
+
+    if (Number.isFinite(distance)) {
+        details.push(
+            distance >= 1000
+                ? `${(distance / 1000).toFixed(2)} km away`
+                : `${Math.round(distance)} metres away`
+        );
+    }
+
+    if (Number.isFinite(similarity)) {
+        details.push(`${Math.round(similarity)}% description similarity`);
+    }
+
+    if (candidate.status) {
+        details.push("Status: " + candidate.status);
+    }
+
+    if (candidate.date) {
+        details.push("Date: " + candidate.date);
+    }
+
+    metadata.textContent = details.join(" • ");
+
+    card.append(heading, description, metadata);
+
+    if (candidate.video_url) {
+        const video = document.createElement("video");
+        video.controls = true;
+        video.playsInline = true;
+        video.preload = "metadata";
+        video.className = "w-full max-h-64 rounded-lg bg-gray-900";
+        video.src = candidate.video_url;
+
+        card.appendChild(video);
+    }
+
+    const sameButton = document.createElement("button");
+    sameButton.type = "button";
+    sameButton.className =
+        "w-full bg-red-600 hover:bg-red-700 text-white rounded-lg py-2 px-4 font-semibold";
+    sameButton.textContent = "This Is the Same Incident";
+
+    sameButton.addEventListener("click", () => {
+        recordSameIncident(candidate.id, sameButton);
+    });
+
+    card.appendChild(sameButton);
+
+    return card;
+}
+
+// ---------------------------------------------------------
+// Record same incident decision
+// ---------------------------------------------------------
+
+async function recordSameIncident(reportId, button) {
+    if (!reportId || submissionInProgress) return;
+
+    if (!confirm(
+        "Confirm that this is the same incident as the existing report? Your new submission will be stopped."
+    )) {
+        return;
+    }
+
+    button.disabled = true;
+    button.textContent = "Recording decision...";
+
+    try {
+        const response = await fetch("/api/reports/duplicate-decision", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                report_id: reportId
+            })
         });
 
         const result = await response.json();
 
-        if (response.ok && result.success) {
-            alert('🎉 Report submitted successfully!');
-            window.location.href = '/dashboard';
-        } else {
-            throw new Error(result.error || 'Upload failed');
+        if (!response.ok || !result.success) {
+            throw new Error(result.error || "Unable to record duplicate decision.");
         }
+
+        reviewState = "blocked";
+
+        byId("submit-report").disabled = true;
+        byId("different-incident").disabled = true;
+
+        showMessage(
+            result.message ||
+            "This submission has been stopped. The existing incident has been identified.",
+            "text-red-700"
+        );
+
+        alert(
+            result.message ||
+            "You linked this to the existing report. No new report was created."
+        );
+        window.location.href = '/dashboard';
+        return;
+
     } catch (error) {
-        console.error('Submit error:', error);
-        alert('❌ Upload failed: ' + error.message);
-        submitBtn.innerHTML = '🚀 Submit Report ✓';
-        submitBtn.disabled = false;
+        console.error(error);
+        button.disabled = false;
+        button.textContent = "This Is the Same Incident";
+
+        showMessage(error.message, "text-red-700");
     }
+}
+
+// ---------------------------------------------------------
+// Check for duplicate reports
+// ---------------------------------------------------------
+
+async function checkForDuplicates() {
+    if (!baseFormReady()) {
+        alert("Please complete the video, category, description and GPS location first.");
+        return;
+    }
+
+    reviewState = "reviewing";
+    submissionInProgress = true;
+    checkSubmitReady();
+
+    const payload = {
+        category: byId("category").value.trim(),
+        description: byId("description").value.trim(),
+        latitude: currentLat,
+        longitude: currentLng
+    };
+
+    try {
+        const response = await fetch("/api/reports/check-duplicates", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify(payload)
+        });
+
+        const result = await response.json();
+
+        if (!response.ok || !result.success) {
+            throw new Error(result.error || "Duplicate screening failed.");
+        }
+
+        duplicateCandidates = Array.isArray(result.candidates)
+            ? result.candidates
+            : [];
+
+        if (duplicateCandidates.length === 0) {
+            reviewState = "clear";
+
+            showMessage(
+                "No similar reports were found. Your report can proceed.",
+                "text-green-700"
+            );
+
+            await submitReport("clear");
+            return;
+        }
+
+        reviewState = "awaiting_decision";
+
+        const container = byId("duplicate-candidates");
+        container.replaceChildren();
+
+        duplicateCandidates.forEach(candidate => {
+            container.appendChild(createCandidateCard(candidate));
+        });
+
+        byId("duplicate-review").classList.remove("hidden");
+
+        showMessage(
+            `${duplicateCandidates.length} possible similar report(s) found. Review before continuing.`,
+            "text-amber-800"
+        );
+
+        byId("different-incident").disabled = false;
+        byId("different-incident").scrollIntoView({
+            behavior: "smooth",
+            block: "center"
+        });
+
+    } catch (error) {
+        console.error("Duplicate screening error:", error);
+
+        reviewState = "unchecked";
+
+        alert(
+            "The duplicate check could not be completed. No report has been uploaded.\n\n" +
+            error.message
+        );
+
+    } finally {
+        submissionInProgress = false;
+        checkSubmitReady();
+    }
+}
+
+// ---------------------------------------------------------
+// Submit after successful duplicate review
+// ---------------------------------------------------------
+
+function uploadWithProgress(formData) {
+    return new Promise(function (resolve, reject) {
+        const wrap  = byId("upload-progress");
+        const bar   = byId("upload-progress-bar");
+        const label = byId("upload-progress-text");
+
+        if (wrap)  wrap.classList.remove("hidden");
+        if (bar)   bar.style.width = "0%";
+        if (label) label.textContent = "Preparing upload...";
+
+        const setStatus = function (text) {
+            if (label) label.textContent = text;
+        };
+
+        fetch("/api/upload-signature", { method: "POST" })
+            .then(function (r) {
+                if (!r.ok) throw new Error("Could not obtain upload signature.");
+                return r.json();
+            })
+            .then(function (sig) {
+                setStatus("Uploading video... 0%");
+
+                return new Promise(function (resolveUpload, rejectUpload) {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open(
+                        "POST",
+                        "https://api.cloudinary.com/v1_1/" + sig.cloud_name + "/video/upload"
+                    );
+
+                    xhr.upload.onprogress = function (e) {
+                        if (!e.lengthComputable) return;
+                        const pct = Math.round((e.loaded / e.total) * 100);
+                        const mbLoaded = (e.loaded / (1024 * 1024)).toFixed(2);
+                        const mbTotal  = (e.total  / (1024 * 1024)).toFixed(2);
+                        if (bar)   bar.style.width = pct + "%";
+                        setStatus("Uploading video... " + pct + "% (" + mbLoaded + " / " + mbTotal + " MB)");
+                    };
+
+                    xhr.upload.onload = function () {
+                        if (bar) bar.style.width = "100%";
+                        setStatus("Upload complete. Saving report...");
+                    };
+
+                    xhr.onload = function () {
+                        let data = {};
+                        try { data = JSON.parse(xhr.responseText); } catch (_) {}
+                        if (xhr.status >= 200 && xhr.status < 300 && data.public_id) {
+                            resolveUpload({ sig: sig, asset: data });
+                        } else {
+                            rejectUpload(new Error((data && data.error && (data.error.message || data.error)) || "Cloudinary upload failed."));
+                        }
+                    };
+
+                    xhr.onerror = function () { rejectUpload(new Error("Network error during upload")); };
+
+                    const fd = new FormData();
+                    fd.append("file", formData.get("video"));
+                    fd.append("api_key", sig.api_key);
+                    fd.append("timestamp", String(sig.timestamp));
+
+                    fd.append("public_id", sig.public_id);
+                    fd.append("signature", sig.signature);
+                    fd.append("type", "authenticated");
+                    xhr.send(fd);
+                });
+            })
+            .then(function (result) {
+                const sig = result.sig;
+                const asset = result.asset;
+
+                const reportForm = new FormData();
+                reportForm.append("category", formData.get("category"));
+                reportForm.append("description", formData.get("description"));
+                reportForm.append("latitude", formData.get("latitude"));
+                reportForm.append("longitude", formData.get("longitude"));
+                reportForm.append("duplicate_review_status", formData.get("duplicate_review_status"));
+                reportForm.append("direct_public_id", sig.public_id);
+                reportForm.append("direct_format", String(asset.format || "").toLowerCase());
+                reportForm.append("direct_report_id", sig.report_id);
+
+                return fetch("/new-report", { method: "POST", body: reportForm });
+            })
+            .then(function (r) {
+                return r.json().then(function (data) {
+                    resolve({ ok: r.ok, status: r.status, data: data });
+                });
+            })
+            .catch(function (err) {
+                reject(err);
+            });
+    });
+}
+async function submitReport(reviewStatus) {
+    if (!baseFormReady()) {
+        alert("Required information is missing. Please check the form.");
+        return;
+    }
+
+    if (!["clear", "different_incident"].includes(reviewStatus)) {
+        alert("A valid duplicate review decision is required.");
+        return;
+    }
+
+    if (
+        reviewStatus === "different_incident" &&
+        reviewState !== "awaiting_decision"
+    ) {
+        alert("Please complete duplicate screening again.");
+        return;
+    }
+
+    if (
+        reviewStatus === "clear" &&
+        reviewState !== "clear"
+    ) {
+        alert("Please complete duplicate screening again.");
+        return;
+    }
+
+    submissionInProgress = true;
+    checkSubmitReady();
+
+    const formData = new FormData();
+
+    formData.append("video", recordedBlob, recordedFileName);
+    formData.append("category", byId("category").value.trim());
+    formData.append("description", byId("description").value.trim());
+    formData.append("latitude", String(currentLat));
+    formData.append("longitude", String(currentLng));
+    formData.append("duplicate_review_status", reviewStatus);
+
+    try {
+        const response = await uploadWithProgress(formData);
+        const result = response.data;
+
+        if (
+            response.status === 409 &&
+            result.duplicate_check_required
+        ) {
+            invalidateDuplicateReview(
+                "The possible duplicate reports changed. Please review again."
+            );
+
+            alert(
+                result.error ||
+                "New similar reports were detected. Please run the duplicate check again."
+            );
+
+            return;
+        }
+
+        if (!response.ok || !result.success) {
+            throw new Error(result.error || "Report submission failed.");
+        }
+
+        reviewState = "submitted";
+
+        alert("Report submitted successfully!");
+        window.location.href = "/dashboard";
+
+    } catch (error) {
+        console.error("Submission error:", error);
+
+        alert("Report submission failed: " + error.message);
+
+    } finally {
+        submissionInProgress = false;
+        checkSubmitReady();
+    }
+}
+
+// ---------------------------------------------------------
+// Explicit different-incident confirmation
+// ---------------------------------------------------------
+
+byId("different-incident").addEventListener("click", async () => {
+    if (reviewState !== "awaiting_decision") {
+        alert("Please complete duplicate screening first.");
+        return;
+    }
+
+    if (!confirm(
+        "I confirm that this is a different incident from all the similar reports displayed. Continue with submission?"
+    )) {
+        return;
+    }
+
+    await submitReport("different_incident");
 });
 
-// Watch form changes
-document.getElementById('category').addEventListener('change', checkSubmitReady);
-document.getElementById('description').addEventListener('input', checkSubmitReady);
-setInterval(checkSubmitReady, 500);
+// ---------------------------------------------------------
+// Main button: duplicate check first, never direct upload
+// ---------------------------------------------------------
 
+byId("submit-report").addEventListener("click", async (event) => {
+    event.preventDefault();
+
+    if (reviewState === "blocked" || reviewState === "submitted") {
+        return;
+    }
+
+    if (!baseFormReady()) {
+        alert("Please complete all required fields and capture GPS location.");
+        return;
+    }
+
+    if (reviewState === "awaiting_decision") {
+        byId("duplicate-review").scrollIntoView({
+            behavior: "smooth",
+            block: "center"
+        });
+        return;
+    }
+
+    await checkForDuplicates();
+});
+
+// ---------------------------------------------------------
+// Invalidate review when report details change
+// ---------------------------------------------------------
+
+byId("category").addEventListener("change", () => {
+    invalidateDuplicateReview(
+        "Category changed. Please check for similar reports again."
+    );
+});
+
+byId("description").addEventListener("input", () => {
+    invalidateDuplicateReview(
+        "Description changed. Please check for similar reports again."
+    );
+});
+
+// ---------------------------------------------------------
 // Initialize
+// ---------------------------------------------------------
+
+byId("start-record").disabled = true;
+
 initCamera();
+requestLocation();
 checkSubmitReady();
 </script>
 
