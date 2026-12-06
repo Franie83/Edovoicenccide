@@ -622,6 +622,111 @@ def get_verified_cloudinary_video(public_id):
         return None
 
 
+def validate_cloudinary_video_duration(
+    public_id,
+    video_format,
+    expected_bytes,
+):
+    """
+    Verify duration from the actual authenticated Cloudinary video.
+
+    The video is streamed to a temporary file with a strict size limit.
+    Neither the signed URL nor Cloudinary credentials are exposed.
+    """
+    temporary_path = None
+    response = None
+    bytes_written = 0
+
+    try:
+        response = cloudinary_storage.open_video_stream(
+            public_id,
+            video_format,
+            method="GET",
+        )
+
+        if response is None or getattr(response, "status", None) != 200:
+            return "The uploaded video could not be retrieved for inspection."
+
+        headers = getattr(response, "headers", {}) or {}
+        content_length = headers.get("Content-Length")
+
+        if content_length is not None:
+            try:
+                declared_length = int(content_length)
+            except (TypeError, ValueError):
+                declared_length = None
+
+            if (
+                declared_length is not None
+                and (
+                    declared_length <= 0
+                    or declared_length > MAX_VIDEO_SIZE_BYTES
+                )
+            ):
+                return "Video file must not exceed 100 MB."
+
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            suffix=f".{video_format}",
+            prefix="edovoice_verify_",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = temporary_file.name
+
+            for chunk in response.stream(
+                amt=64 * 1024,
+                decode_content=False,
+            ):
+                if not isinstance(chunk, (bytes, bytearray)):
+                    return "The uploaded video stream could not be verified."
+
+                if not chunk:
+                    continue
+
+                bytes_written += len(chunk)
+
+                if bytes_written > MAX_VIDEO_SIZE_BYTES:
+                    return "Video file must not exceed 100 MB."
+
+                temporary_file.write(chunk)
+
+            temporary_file.flush()
+
+        if bytes_written <= 0:
+            return "The uploaded video is empty."
+
+        if bytes_written != expected_bytes:
+            return "The uploaded video size could not be verified."
+
+        return validate_video_file(temporary_path)
+
+    except Exception as exc:
+        print(
+            "Cloudinary video duration verification failed: "
+            f"{type(exc).__name__}"
+        )
+        return "The uploaded video duration could not be verified."
+
+    finally:
+        if response is not None:
+            try:
+                cloudinary_storage.close_video_stream(response)
+            except Exception as exc:
+                print(
+                    "Cloudinary verification stream cleanup failed: "
+                    f"{type(exc).__name__}"
+                )
+
+        if temporary_path and os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError as exc:
+                print(
+                    "Temporary video cleanup failed: "
+                    f"{type(exc).__name__}"
+                )
+
+
 def verify_cloudinary_public_id(public_id):
     """Compatibility wrapper for authenticated video verification."""
     return get_verified_cloudinary_video(public_id)
@@ -1804,6 +1909,34 @@ def new_report():
                     duration_has_valid_type
                     and 0 < actual_duration <= MAX_VIDEO_DURATION_SECONDS
                 )
+
+                duration_verification_error = None
+
+                # Cloudinary may omit duration for browser-recorded WebM.
+                # In that case, inspect the actual authenticated video bytes.
+                if (
+                    actual_duration is None
+                    and format_is_valid
+                    and format_matches_browser
+                    and size_is_within_limit
+                ):
+                    duration_verification_error = (
+                        validate_cloudinary_video_duration(
+                            cloudinary_public_id,
+                            actual_format.lower(),
+                            actual_bytes,
+                        )
+                    )
+
+                    duration_is_within_limit = (
+                        duration_verification_error is None
+                    )
+
+                    print(
+                        "[Cloudinary duration fallback] "
+                        f"verified={duration_is_within_limit}; "
+                        f"reason={duration_verification_error!r}"
+                    )
 
                 metadata_valid = all((
                     format_is_valid,
