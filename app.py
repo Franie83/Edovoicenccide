@@ -175,6 +175,65 @@ app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100MB
 MAX_VIDEO_SIZE_BYTES = 100 * 1024 * 1024
 MAX_VIDEO_DURATION_SECONDS = 60
 
+# EDOVOICE_FFPROBE_STARTUP_DIAGNOSTIC
+def log_ffprobe_startup_diagnostic():
+    """Report FFprobe availability without blocking application startup."""
+    print("[EdoVoice FFprobe diagnostic] Starting executable check.")
+
+    try:
+        executable = (
+            os.environ.get("FFPROBE_PATH")
+            or shutil.which("ffprobe")
+        )
+
+        if not executable or not os.path.isfile(executable):
+            print(
+                "[EdoVoice FFprobe diagnostic] "
+                "NOT FOUND: FFprobe is unavailable."
+            )
+            return
+
+        print(
+            "[EdoVoice FFprobe diagnostic] "
+            f"Executable: {executable}"
+        )
+
+        result = subprocess.run(
+            [executable, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+        if result.returncode == 0:
+            version_line = (
+                result.stdout.strip().splitlines()[0]
+                if result.stdout.strip()
+                else "Version output unavailable."
+            )
+            print(
+                "[EdoVoice FFprobe diagnostic] "
+                f"PASS: {version_line}"
+            )
+        else:
+            print(
+                "[EdoVoice FFprobe diagnostic] "
+                f"FAILED: exit code {result.returncode}"
+            )
+
+    except Exception as exc:
+        print(
+            "[EdoVoice FFprobe diagnostic] "
+            f"ERROR: {type(exc).__name__}"
+        )
+
+    print("[EdoVoice FFprobe diagnostic] Startup check completed.")
+
+
+log_ffprobe_startup_diagnostic()
+
+
 
 ALLOWED_VIDEO_EXTENSIONS = {'mp4', 'mov', 'avi', 'mkv', 'webm'}
 
