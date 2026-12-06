@@ -34,6 +34,24 @@ atexit.register(_cleanup_test_environment)
 import app as app_module
 
 
+class _FakeCloudinaryStreamResponse:
+    def __init__(self, payload):
+        self.payload = payload
+        self.status = 200
+        self.headers = {"Content-Length": str(len(payload))}
+        self.closed = False
+        self.released = False
+
+    def stream(self, amt=65536, decode_content=False):
+        yield self.payload
+
+    def close(self):
+        self.closed = True
+
+    def release_conn(self):
+        self.released = True
+
+
 class ComplaintCloudinaryTests(unittest.TestCase):
 
     def setUp(self):
@@ -556,6 +574,133 @@ class ComplaintCloudinaryTests(unittest.TestCase):
         resource_mock.assert_called_once()
         delete_mock.assert_not_called()
         self.assertIsNone(app_module.Report.query.get(report_id))
+
+
+    def test_missing_cloudinary_duration_validates_authenticated_webm_bytes(self):
+        report_id = "report-direct-missing-duration-valid-001"
+        public_id = f"edovoice/reports/{report_id}"
+        payload = b"w" * 37307
+
+        metadata = self.valid_direct_metadata(public_id)
+        metadata.update({
+            "format": "webm",
+            "bytes": len(payload),
+            "duration": None,
+        })
+
+        upstream = _FakeCloudinaryStreamResponse(payload)
+        inspected_paths = []
+
+        def inspect_actual_video(path):
+            video_path = Path(path)
+            self.assertTrue(video_path.exists())
+            self.assertEqual(video_path.stat().st_size, len(payload))
+            inspected_paths.append(video_path)
+            return None
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "open_video_stream",
+            return_value=upstream,
+        ) as stream_mock, patch.object(
+            app_module,
+            "validate_video_file",
+            side_effect=inspect_actual_video,
+        ) as validator_mock, patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, _ = self.submit_direct_report(
+                metadata,
+                direct_format="webm",
+            )
+
+        self.assertEqual(
+            response.status_code,
+            200,
+            response.get_data(as_text=True),
+        )
+        self.assertTrue(response.get_json()["success"])
+        self.assertEqual(response.get_json()["report_id"], report_id)
+
+        stream_mock.assert_called_once_with(
+            public_id,
+            "webm",
+            method="GET",
+        )
+        validator_mock.assert_called_once()
+        self.assertEqual(len(inspected_paths), 1)
+        self.assertFalse(inspected_paths[0].exists())
+        self.assertTrue(upstream.closed)
+        self.assertTrue(upstream.released)
+        delete_mock.assert_not_called()
+
+        self.assertIsNotNone(app_module.Report.query.get(report_id))
+        self.assertIsNotNone(
+            app_module.AuditTrail.query.filter_by(
+                report_id=report_id,
+                action="submitted",
+            ).first()
+        )
+
+    def test_missing_cloudinary_duration_rejects_video_over_60_seconds(self):
+        report_id = "report-direct-missing-duration-long-001"
+        public_id = f"edovoice/reports/{report_id}"
+        payload = b"w" * 37307
+
+        metadata = self.valid_direct_metadata(public_id)
+        metadata.update({
+            "format": "webm",
+            "bytes": len(payload),
+            "duration": None,
+        })
+
+        upstream = _FakeCloudinaryStreamResponse(payload)
+        inspected_paths = []
+
+        def reject_long_video(path):
+            video_path = Path(path)
+            self.assertTrue(video_path.exists())
+            inspected_paths.append(video_path)
+            return "Video duration must not exceed 60 seconds."
+
+        with patch.object(
+            app_module.cloudinary_storage,
+            "open_video_stream",
+            return_value=upstream,
+        ), patch.object(
+            app_module,
+            "validate_video_file",
+            side_effect=reject_long_video,
+        ), patch.object(
+            app_module.cloudinary_storage,
+            "delete_video",
+        ) as delete_mock:
+            response, _ = self.submit_direct_report(
+                metadata,
+                direct_format="webm",
+            )
+
+        self.assertEqual(
+            response.status_code,
+            400,
+            response.get_data(as_text=True),
+        )
+        self.assertFalse(response.get_json()["success"])
+        delete_mock.assert_called_once_with(public_id)
+
+        self.assertTrue(upstream.closed)
+        self.assertTrue(upstream.released)
+        self.assertEqual(len(inspected_paths), 1)
+        self.assertFalse(inspected_paths[0].exists())
+
+        self.assertIsNone(app_module.Report.query.get(report_id))
+        self.assertEqual(
+            app_module.AuditTrail.query.filter_by(
+                report_id=report_id,
+            ).count(),
+            0,
+        )
 
 
 class ResolutionVideoPlaybackTests(unittest.TestCase):
