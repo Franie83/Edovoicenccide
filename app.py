@@ -1774,17 +1774,60 @@ def new_report():
                 actual_bytes = cloudinary_metadata.get("bytes")
                 actual_duration = cloudinary_metadata.get("duration")
 
-                metadata_valid = (
+                format_is_valid = (
                     isinstance(actual_format, str)
                     and actual_format.lower() in ALLOWED_VIDEO_EXTENSIONS
+                )
+
+                format_matches_browser = (
+                    isinstance(actual_format, str)
                     and actual_format.lower() == direct_format
-                    and isinstance(actual_bytes, int)
+                )
+
+                size_has_valid_type = (
+                    isinstance(actual_bytes, int)
                     and not isinstance(actual_bytes, bool)
+                )
+
+                size_is_within_limit = (
+                    size_has_valid_type
                     and 0 < actual_bytes <= MAX_VIDEO_SIZE_BYTES
-                    and isinstance(actual_duration, (int, float))
+                )
+
+                duration_has_valid_type = (
+                    isinstance(actual_duration, (int, float))
                     and not isinstance(actual_duration, bool)
                     and math.isfinite(actual_duration)
+                )
+
+                duration_is_within_limit = (
+                    duration_has_valid_type
                     and 0 < actual_duration <= MAX_VIDEO_DURATION_SECONDS
+                )
+
+                metadata_valid = all((
+                    format_is_valid,
+                    format_matches_browser,
+                    size_is_within_limit,
+                    duration_is_within_limit,
+                ))
+
+                # Diagnostic only: never log credentials or the Cloudinary public ID.
+                print(
+                    "[Cloudinary upload validation] "
+                    f"actual_format={actual_format!r}; "
+                    f"browser_format={direct_format!r}; "
+                    f"format_allowed={format_is_valid}; "
+                    f"format_matches={format_matches_browser}; "
+                    f"bytes={actual_bytes!r}; "
+                    f"bytes_type={type(actual_bytes).__name__}; "
+                    f"size_type_valid={size_has_valid_type}; "
+                    f"size_within_limit={size_is_within_limit}; "
+                    f"duration={actual_duration!r}; "
+                    f"duration_type={type(actual_duration).__name__}; "
+                    f"duration_type_valid={duration_has_valid_type}; "
+                    f"duration_within_limit={duration_is_within_limit}; "
+                    f"metadata_valid={metadata_valid}"
                 )
 
                 if not metadata_valid:
