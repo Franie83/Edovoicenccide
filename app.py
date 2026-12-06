@@ -136,6 +136,34 @@ app.config.update(
     DEBUG=not IS_PRODUCTION,
 )
 
+# Local-only development quick-access accounts.
+# Never load demo credentials in production.
+QUICK_ACCESS_ACCOUNTS = []
+
+if not IS_PRODUCTION:
+    quick_access_definitions = [
+        ("Super Admin", "SUPER_ADMIN"),
+        ("Admin", "ADMIN"),
+        ("User", "RESIDENT"),
+    ]
+
+    for label, account_key in quick_access_definitions:
+        phone = os.environ.get(
+            f"EDOVOICE_QUICK_{account_key}_PHONE", ""
+        ).strip()
+        password = os.environ.get(
+            f"EDOVOICE_QUICK_{account_key}_PASSWORD", ""
+        )
+
+        if phone and password:
+            QUICK_ACCESS_ACCOUNTS.append({
+                "label": label,
+                "phone": phone,
+                "password": password,
+            })
+
+app.config["QUICK_ACCESS_ACCOUNTS"] = QUICK_ACCESS_ACCOUNTS
+
 # ========== Database configuration ==========
 # Local development defaults to SQLite.
 # Production requires a PostgreSQL DATABASE_URL.
@@ -555,6 +583,16 @@ def login_required(f):
     def decorated_function(*args, **kwargs):
         if 'user_phone' not in session:
             return redirect(url_for('login'))
+
+        user = get_user(session['user_phone'])
+        if user is None:
+            session.clear()
+            flash(
+                'Your session is no longer valid. Please login again.',
+                'error'
+            )
+            return redirect(url_for('login'))
+
         return f(*args, **kwargs)
 
     return decorated_function
@@ -1310,6 +1348,14 @@ def resend_reset_link():
 def dashboard():
     session.pop("_flashes", None)  # Clear stale error messages
     user = get_user(session['user_phone'])
+    if user is None:
+        session.clear()
+        flash(
+            'Your session is no longer valid. Please login again.',
+            'error'
+        )
+        return redirect(url_for('login'))
+
     page = request.args.get('page', 1, type=int)
     status = request.args.get('status')
     search = request.args.get('search', '')

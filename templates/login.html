@@ -102,35 +102,29 @@
 
 
 
-            <!-- Quick Access: retained for local and Render testing -->
+            <!-- Local development quick access; credentials come from environment variables. -->
+{% if config.get('DEBUG', false) and config.get('QUICK_ACCESS_ACCOUNTS') %}
             <div class="border border-amber-300 bg-amber-50 rounded-2xl p-4 space-y-3">
                 <div>
                     <h3 class="text-sm font-bold text-amber-900">
                         Development Quick Access
                     </h3>
                     <p class="text-xs text-amber-800 mt-1">
-                        Testing accounts only. Select an account to fill the login fields.
+                        Select an account to sign in automatically.
                     </p>
                 </div>
 
                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {% for account in config.get('QUICK_ACCESS_ACCOUNTS', []) %}
                     <button type="button"
-                            onclick="quickLogin('07000000001', 'super123')"
-                            class="rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold py-3 px-2">
-                        Super Admin
+                            onclick='quickLogin({{ account.phone|tojson }}, {{ account.password|tojson }})'
+                            class="rounded-xl {% if loop.index0 == 0 %}bg-indigo-600 hover:bg-indigo-700{% elif loop.index0 == 1 %}bg-blue-600 hover:bg-blue-700{% else %}bg-emerald-600 hover:bg-emerald-700{% endif %} text-white text-xs font-semibold py-3 px-2">
+                        {{ account.label }}
                     </button>
-                    <button type="button"
-                            onclick="quickLogin('00000000000', 'admin123')"
-                            class="rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold py-3 px-2">
-                        Admin
-                    </button>
-                    <button type="button"
-                            onclick="quickLogin('08161214812', 'user123')"
-                            class="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold py-3 px-2">
-                        User
-                    </button>
+                    {% endfor %}
                 </div>
             </div>
+{% endif %}
 
             <!-- Sign Up Link -->
             <div class="text-center pt-4 border-t border-gray-200">
@@ -148,9 +142,23 @@
 <script>
 
 function quickLogin(phone, password) {
-    document.getElementById('phoneNumber').value = phone;
-    document.getElementById('password').value = password;
-    document.getElementById('password').focus();
+    const phoneInput = document.getElementById('phoneNumber');
+    const passwordInput = document.getElementById('password');
+
+    if (!phoneInput || !passwordInput) {
+        console.error('Quick login failed: login fields not found.');
+        return;
+    }
+
+    const loginForm = phoneInput.closest('form');
+    if (!loginForm) {
+        console.error('Quick login failed: login form not found.');
+        return;
+    }
+
+    phoneInput.value = phone;
+    passwordInput.value = password;
+    loginForm.requestSubmit();
 }
 
 function togglePassword() {
